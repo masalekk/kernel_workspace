@@ -182,34 +182,28 @@ echo "[+] Hook execve/faccessat/newfstatat/reboot ADA di tree."
 # search: 0 hasil). Kalau dibiarkan, build gagal di LINK vmlinux
 # (undefined reference — persis kernelworkspaces run #7).
 # Hook ret itu cuma dibutuhkan Android 16+, HP ini Android 13.
-# Hapus blok #if...#endif yang mengandung kedua fungsi itu.
+# Hapus baris-baris yang memanggil kedua fungsi itu (baris extern
+# dan baris call). JANGAN hapus blok #if...#endif-nya: blok extern
+# di file ini BERSARANG (#if KSU di luar, #if ARCH_WANT_STAT64 di
+# dalam, cuma satu #endif di tengah) — regex penghapus blok yang
+# dipakai sebelumnya salah potong dan menyisakan "#endif without
+# #if" (run #31 gagal di fs/stat.c:390 karena ini). Hapus baris
+# saja: struktur #if/#endif tetap seimbang, blok kosong tidak
+# apa-apa buat preprocessor.
 python3 - <<'PY'
 from pathlib import Path
-import re
 
 p = Path('fs/stat.c')
-text = p.read_text()
-for func in ('ksu_handle_newfstat_ret', 'ksu_handle_fstat64_ret'):
-    # Hapus SEMUA blok #if...#endif yang mengandung fungsi ini —
-    # ada dua per fungsi: satu blok deklarasi extern, satu blok
-    # pemanggilan. Satu kali subn() tidak cukup (diuji di file
-    # fs/stat.c asli: sekali hapus cuma kena blok extern, call-nya
-    # ketinggalan dan link tetap gagal).
-    pattern = re.compile(
-        r'#if[^\n]*\n(?:(?!#endif).*\n)*?.*' + re.escape(func) + r'.*\n(?:(?!#endif).*\n)*?#endif[^\n]*\n',
-        re.MULTILINE)
-    removed = 0
-    while func in text:
-        new_text, n = pattern.subn('', text, count=1)
-        if n == 0:
-            raise SystemExit(f'fs/stat.c: {func} masih ada tapi bloknya tidak ketemu polanya — cek manual')
-        text = new_text
-        removed += 1
-    if removed:
-        print(f'fs/stat.c: {removed} blok {func} dihapus')
-    else:
-        print(f'fs/stat.c: {func} sudah tidak ada, skip')
-p.write_text(text)
+lines = p.read_text().splitlines(keepends=True)
+kept = [l for l in lines
+        if 'ksu_handle_newfstat_ret' not in l
+        and 'ksu_handle_fstat64_ret' not in l]
+removed = len(lines) - len(kept)
+if removed == 0:
+    print('fs/stat.c: tidak ada baris ret_hook, skip')
+else:
+    p.write_text(''.join(kept))
+    print(f'fs/stat.c: {removed} baris ret_hook dihapus')
 PY
 if grep -q 'ksu_handle_newfstat_ret\|ksu_handle_fstat64_ret' fs/stat.c; then
   echo "ERROR: ret_hook newfstat/fstat64 masih ada di fs/stat.c" >&2
