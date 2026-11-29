@@ -1,6 +1,41 @@
 #!/bin/bash
 set -e
 
+# ============================================================================
+# b.sh — SukiSU Nova (BUKAN ReSukiSU lagi)
+# Basis: b.sh commit 9f6e7ec di repo ini — versi yang dipakai run #27
+# (Build Kernel Otomatis #27, SUKSES 18 Okt 2026 22:04, 7m 53s,
+# artifact Hasil-Kernel-Sprd 12,7 MB).
+# Perubahan vs versi itu:
+#   - ReSukiSU diganti SukiSU Nova v3.0.0 branch builtin
+#     (git clone --depth 1 --branch builtin
+#      https://github.com/SukiSU-Nova/SukiSU-Nova.git)
+#   - SUSFS TETAP MATI: Nova v3.0.0 memanggil fungsi SUSFS yang
+#     baru ada di SUSFS > v1.5.5, sedangkan susfs4ksu buat 4.14
+#     cuma v1.5.5 (susfs_add_sus_path_loop,
+#     susfs_get_enabled_features, susfs_add_sus_avd_allowed_by_type
+#     dll. tidak ada di v1.5.5) — kalau KSU_SUSFS=y, build gagal
+#     di compile/link Nova. Root tetap jalan tanpa SUSFS.
+#   - Backport fixes Nova di kernel 4.14 (TAHAP 1b, sudah
+#     terbukti di repo kernelworkspaces run #8 yang sukses):
+#     guard static_call.h, guard KSU_NO_PREINIT, access_ok 3-arg,
+#     kvcalloc -> kcalloc, guard pol/old_pol di rules.c.
+#   - Manual hook TIDAK dipasang ulang: tree repo ini SUDAH
+#     punya hook KSU nempel di fs/exec.c, fs/open.c, fs/stat.c,
+#     kernel/reboot.c (era ReSukiSU), dan nama fungsinya SAMA
+#     dengan yang Nova sediakan (ksu_handle_execveat,
+#     ksu_handle_faccessat, ksu_handle_stat,
+#     ksu_handle_sys_reboot). TAHAP 1c cuma VERIFIKASI hook itu
+#     ada, plus HAPUS ret_hook newfstat/fstat64 dari fs/stat.c
+#     karena fungsi ksu_handle_newfstat_ret /
+#     ksu_handle_fstat64_ret TIDAK ADA di Nova v3.0.0
+#     (itu yang bikin link error di kernelworkspaces run #7).
+#   - path_umount SUDAH ADA di fs/namespace.c tree ini — jadi
+#     backport cuma fallback kalau suatu hari hilang.
+#   - LOCALVERSION "-Nova-@masalek" supaya kernelnya gampang
+#     dibedakan dari build ReSukiSU.
+# ============================================================================
+
 # ==========================================
 # INISIALISASI & PATH
 # ==========================================
@@ -14,322 +49,243 @@ export BSP_BUILD_FAMILY=sharkl3
 export BSP_BUILD_ANDROID_OS=y
 export DEFCONFIG="a3core_eur_open_defconfig"
 
-# ---- Opsi ----
-ENABLE_SUSFS=1                                   # 0 = build tanpa SuSFS
-SUSFS_REPO="https://gitlab.com/simonpunk/susfs4ksu.git"
-SUSFS_BRANCH="kernel-4.14"
-SUSFS_SUS_MOUNT=0                                # 0 = aman buat boot pertama. Set 1 SETELAH kernel terbukti boot
-LOCALVERSION_BASE="-Perf-v2s-BakaSU"             # nama kernel (uname -r), -SUSFS dan -@masalek ditambah otomatis
-
 # ==========================================
-# TAHAP 1: KSU Integration (BakaSU/ReSukiSU)
+# TAHAP 1: KSU Integration (SukiSU Nova builtin)
 # ==========================================
-echo "[+] Mengintegrasikan BakaSU/ReSukiSU..."
+echo "[+] Mengintegrasikan SukiSU Nova (builtin)..."
 cd "$KERNEL_ROOT"
 
 rm -rf "$KERNEL_ROOT/KernelSU"
-git clone --depth=1 https://github.com/ReSukiSU/ReSukiSU.git "$KERNEL_ROOT/KernelSU"
-echo "[+] KSU commit: $(git -C "$KERNEL_ROOT/KernelSU" rev-parse HEAD)"
+git clone --depth=1 --branch builtin https://github.com/SukiSU-Nova/SukiSU-Nova.git "$KERNEL_ROOT/KernelSU"
+echo "[+] SukiSU Nova commit: $(git -C "$KERNEL_ROOT/KernelSU" rev-parse HEAD)"
+echo "[+] Branch ter-checkout: $(git -C "$KERNEL_ROOT/KernelSU" rev-parse --abbrev-ref HEAD)"
 
 echo "[+] Cek symlink drivers/kernelsu:"
 ls -la "$KERNEL_ROOT/drivers/" | grep -i kernelsu || echo "[!] drivers/kernelsu TIDAK ADA"
-echo "[+] Opsi KSU di Kconfig:"
+echo "[+] Opsi KSU di Kconfig SukiSU Nova:"
 grep -n "^config \|^	bool\|default" "$KERNEL_ROOT/KernelSU/kernel/Kconfig" | head -60 || true
 
-# ==========================================
-# TAHAP 1b: SuSFS (patch sisi kernel)
-# ==========================================
-if [ "$ENABLE_SUSFS" = "1" ]; then
-    echo "[+] Integrasi SuSFS ($SUSFS_BRANCH)..."
-    rm -rf /tmp/susfs
-    git clone --depth=1 -b "$SUSFS_BRANCH" "$SUSFS_REPO" /tmp/susfs
-    PATCH=/tmp/susfs/kernel_patches/50_add_susfs_in_kernel-4.14.patch
-    if [ ! -f "$PATCH" ]; then
-        echo "[!] Patch tidak ditemukan: $PATCH"
-        ls /tmp/susfs/kernel_patches || true
-        exit 1
-    fi
-
-    cd "$KERNEL_ROOT"
-
-    # Salin susfs.c/susfs.h HANYA kalau patch tidak membuat file itu sendiri
-    if ! grep -q '^+++ b/fs/susfs.c' "$PATCH"; then
-        cp /tmp/susfs/kernel_patches/fs/susfs*.c fs/ 2>/dev/null || true
-        cp /tmp/susfs/kernel_patches/include/linux/susfs*.h include/linux/ 2>/dev/null || true
-    fi
-
-    echo "[+] Dry-run patch SuSFS..."
-    patch -p1 --dry-run < "$PATCH" || true
-
-    echo "[+] Apply patch SuSFS..."
-    patch -p1 --no-backup-if-mismatch < "$PATCH" || echo "[!] Ada hunk gagal, mencoba perbaikan otomatis..."
-
-    echo "[+] Memperbaiki hunk yang gagal (include/hook yang beda di source Samsung)..."
-    python3 - <<'PYEOF' || true
-import os, re, sys
-
-root = os.environ["KERNEL_ROOT"]
-log, bad = [], []
-
-
-def rd(p):
-    with open(os.path.join(root, p), encoding="utf-8", errors="surrogateescape") as f:
-        return f.read()
-
-
-def wr(p, s):
-    with open(os.path.join(root, p), "w", encoding="utf-8", errors="surrogateescape") as f:
-        f.write(s)
-
-
-def rm_rej(p):
-    f = os.path.join(root, p + ".rej")
-    if os.path.exists(f):
-        os.remove(f)
-
-
-def ok(p, m):
-    log.append("[OK]    %-24s %s" % (p, m))
-
-
-def skip(p, m):
-    log.append("[SKIP]  %-24s %s" % (p, m))
-
-
-def fail(p, m):
-    bad.append(p)
-    log.append("[GAGAL] %-24s %s" % (p, m))
-
-
-def func_span(src, header_re):
-    m = re.search(header_re, src, re.M)
-    if not m:
-        return None
-    op = src.find("{", m.end())
-    if op < 0:
-        return None
-    depth = 0
-    for i in range(op, len(src)):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return m.start(), op, i
-    return None
-
-
-# ---------------------------------------------------------------- namei.c
-def fix_namei():
-    p = "fs/namei.c"
-    s = rd(p)
-    if "susfs_def.h" in s:
-        rm_rej(p)
-        return skip(p, "include sudah ada")
-    m = re.search(r'^#include "internal.h"\n', s, re.M)
-    if not m:
-        return fail(p, '#include "internal.h" tidak ketemu')
-    blk = ("#if defined(CONFIG_KSU_SUSFS_SUS_PATH) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
-           "#include <linux/susfs_def.h>\n#endif\n\n")
-    wr(p, s[:m.start()] + blk + s[m.start():])
-    rm_rej(p)
-    ok(p, "include susfs_def.h ditambah")
-
-
-# ------------------------------------------------------------- task_mmu.c
-def fix_task_mmu():
-    p = "fs/proc/task_mmu.c"
-    s = rd(p)
-    if "susfs_def.h" in s:
-        rm_rej(p)
-        return skip(p, "include sudah ada")
-    m = re.search(r'^#include <asm/elf.h>\n', s, re.M)
-    if not m:
-        return fail(p, "#include <asm/elf.h> tidak ketemu")
-    blk = ("#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif\n\n")
-    wr(p, s[:m.start()] + blk + s[m.start():])
-    rm_rej(p)
-    ok(p, "include susfs_def.h ditambah")
-
-
-# ------------------------------------------------------------- cmdline.c
-def fix_cmdline():
-    p = "fs/proc/cmdline.c"
-    s = rd(p)
-    if "susfs_spoof_cmdline_or_bootconfig" in s:
-        rm_rej(p)
-        return skip(p, "sudah ada")
-    m1 = re.search(r'^static int cmdline_proc_show\(', s, re.M)
-    m2 = re.search(r'^[ \t]*seq_printf\(m, "%s\\n", saved_command_line\);', s, re.M)
-    if not (m1 and m2):
-        rm_rej(p)  # fitur spoof cmdline dimatikan, aman dilewati
-        return skip(p, "pola beda, dilewati (SPOOF_CMDLINE dimatikan)")
-    body = ("#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
-            "\tif (!susfs_spoof_cmdline_or_bootconfig(m)) {\n"
-            "\t\tseq_putc(m, '\\n');\n\t\treturn 0;\n\t}\n#endif\n")
-    decl = ("#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
-            "extern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n#endif\n\n")
-    s = s[:m2.start()] + body + s[m2.start():]
-    s = s[:m1.start()] + decl + s[m1.start():]
-    wr(p, s)
-    rm_rej(p)
-    ok(p, "hook spoof cmdline dipasang")
-
-
-# --------------------------------------------------------------- readdir.c
-def fix_readdir():
-    p = "fs/readdir.c"
-    s = rd(p)
-    span = func_span(s, r'^static int compat_fillonedir\(')
-    if not span:
-        return fail(p, "compat_fillonedir tidak ketemu")
-    st, op, cl = span
-    body = s[op:cl + 1]
-    if "susfs_sus_ino_for_filldir64" in body:
-        rm_rej(p)
-        return skip(p, "hook sudah ada di compat_fillonedir")
-    m = re.search(r'if \(buf->result\)\s*\n\s*return -EINVAL;[ \t]*\n', body)
-    if not m:
-        return fail(p, "pola 'if (buf->result) return -EINVAL;' tidak ketemu di compat_fillonedir")
-    blk = ("#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
-           "\tif (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) && susfs_sus_ino_for_filldir64(ino)) {\n"
-           "\t\treturn 0;\n\t}\n#endif\n")
-    body = body[:m.end()] + blk + body[m.end():]
-    wr(p, s[:op] + body + s[cl + 1:])
-    rm_rej(p)
-    ok(p, "hook SUS_PATH dipasang di compat_fillonedir")
-
-
-# ------------------------------------------------------------- namespace.c
-NS_TOP_INC = ("#if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)\n"
-              "#include <linux/susfs_def.h>\n#endif\n\n")
-NS_TOP_DECL = """
-#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-extern bool susfs_is_current_ksu_domain(void);
-extern bool susfs_is_current_zygote_domain(void);
-
-static DEFINE_IDA(susfs_mnt_id_ida);
-static DEFINE_IDA(susfs_mnt_group_ida);
-static int susfs_mnt_id_start = DEFAULT_SUS_MNT_ID;
-static int susfs_mnt_group_start = DEFAULT_SUS_MNT_GROUP_ID;
-
-#define CL_ZYGOTE_COPY_MNT_NS BIT(24) /* used by copy_mnt_ns() */
-#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */
-#endif
-
-#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
-extern void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);
-bool susfs_is_auto_add_sus_ksu_default_mount_enabled = true;
-#endif
-#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
-extern int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);
-bool susfs_is_auto_add_sus_bind_mount_enabled = true;
-#endif
-#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT
-extern void susfs_auto_add_try_umount_for_bind_mount(struct path *path);
-bool susfs_is_auto_add_try_umount_for_bind_mount_enabled = true;
-#endif
-"""
-NS_BOTTOM_UMOUNT = """
-#ifdef CONFIG_KSU_SUSFS_TRY_UMOUNT
-extern void susfs_try_umount_all(uid_t uid);
-void susfs_run_try_umount_for_current_mnt_ns(void) {
-	struct mount *mnt;
-	struct mnt_namespace *mnt_ns;
-
-	mnt_ns = current->nsproxy->mnt_ns;
-	// Lock the namespace
-	namespace_lock();
-	list_for_each_entry(mnt, &mnt_ns->list, mnt_list) {
-		// Change the sus mount to be private
-		if (mnt->mnt_id >= DEFAULT_SUS_MNT_ID) {
-			change_mnt_propagation(mnt, MS_PRIVATE);
-		}
-	}
-	// Unlock the namespace
-	namespace_unlock();
-	susfs_try_umount_all(current_uid().val);
+# Sanity: branch builtin HARUS punya config KSU_SUSFS di Kconfig.
+# (Di Kconfig namanya ditulis "config KSU_SUSFS", BUKAN
+# "CONFIG_KSU_SUSFS" — prefix CONFIG_ cuma ada di .config.)
+grep -q 'config KSU_SUSFS' "$KERNEL_ROOT/KernelSU/kernel/Kconfig" || {
+  echo "ERROR: config KSU_SUSFS tidak ada di KernelSU/kernel/Kconfig — branch builtin tidak terpasang dengan benar" >&2
+  exit 1
 }
-#endif
-"""
-NS_BOTTOM_DEVNAME = """#ifdef CONFIG_KSU_SUSFS
-bool susfs_is_mnt_devname_ksu(struct path *path) {
-	struct mount *mnt;
+echo "[+] config KSU_SUSFS ADA — builtin terpasang benar."
 
-	if (path && path->mnt) {
-		mnt = real_mount(path->mnt);
-		if (mnt && mnt->mnt_devname && !strcmp(mnt->mnt_devname, "KSU")) {
-			return true;
-		}
-	}
-	return false;
-}
-#endif
-"""
+# ==========================================
+# TAHAP 1b: Backport fixes Nova di kernel 4.14
+# ==========================================
+echo "[+] Backport fixes SukiSU Nova untuk kernel 4.14..."
+cd "$KERNEL_ROOT"
+python3 - <<'PY'
+from pathlib import Path
 
+def patch(path, old, new, what):
+    p = Path(path)
+    text = p.read_text()
+    if new.strip() in text:
+        print(f'{path}: {what} sudah ada, skip')
+        return
+    if old not in text:
+        raise SystemExit(f'{path}: anchor untuk {what} tidak ditemukan — cek versi SukiSU yang ter-checkout')
+    p.write_text(text.replace(old, new, 1))
+    print(f'{path}: {what} dipasang')
 
-def fix_namespace():
-    p = "fs/namespace.c"
-    s = rd(p)
-    notes = []
-    if "susfs_mnt_id_ida" not in s:
-        m = re.search(r'^#include "pnode.h"\n', s, re.M)
-        if not m:
-            return fail(p, '#include "pnode.h" tidak ketemu')
-        s = s[:m.start()] + NS_TOP_INC + s[m.start():]
-        m = re.search(r'^#include "internal.h"\n', s, re.M)
-        if not m:
-            return fail(p, '#include "internal.h" tidak ketemu')
-        s = s[:m.end()] + NS_TOP_DECL + s[m.end():]
-        notes.append("blok atas")
-    if not re.search(r'void susfs_run_try_umount_for_current_mnt_ns\(', s):
-        s = s.rstrip("\n") + "\n" + NS_BOTTOM_UMOUNT
-        notes.append("try_umount")
-    if not re.search(r'bool susfs_is_mnt_devname_ksu\(struct path', s):
-        s = s.rstrip("\n") + "\n" + NS_BOTTOM_DEVNAME
-        notes.append("devname_ksu")
-    wr(p, s)
-    rm_rej(p)
-    if notes:
-        ok(p, "ditambah: " + ", ".join(notes))
+# 1. static_call.h: static call baru ada di Linux 5.7+, kernel ini
+#    4.14. Ini SATU-SATUNYA pemakaian static_call di branch builtin.
+patch('KernelSU/kernel/kernel_includes.h',
+    '#include <linux/static_call.h>',
+    '#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)\n'
+    '#include <linux/static_call.h>\n'
+    '#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0) */',
+    'guard static_call.h')
+
+# 2. preinit.h: Makefile Nova nambah -DKSU_NO_PREINIT di command line,
+#    dan file ini juga #define KSU_NO_PREINIT tanpa guard -> macro
+#    redefined (-Werror). Bungkus dengan #ifndef.
+patch('KernelSU/kernel/preinit/common/preinit.h',
+    '#if !defined(CONFIG_ARM64) || !defined(KSU_CAN_USE_JUMP_LABEL)\n#define KSU_NO_PREINIT\n#endif',
+    '#if !defined(CONFIG_ARM64) || !defined(KSU_CAN_USE_JUMP_LABEL)\n'
+    '#ifndef KSU_NO_PREINIT\n'
+    '#define KSU_NO_PREINIT\n'
+    '#endif\n'
+    '#endif',
+    'guard KSU_NO_PREINIT di preinit.h')
+
+# 3. kpm.c: access_ok() 2-arg cuma ada di kernel 5.0+, di 4.14
+#    bentuknya access_ok(type, addr, size).
+patch('KernelSU/kernel/extension/kpm/kpm.c',
+    '    if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;',
+    '#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)\n'
+    '    if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;\n'
+    '#else\n'
+    '    if (!access_ok(VERIFY_WRITE, u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;\n'
+    '#endif',
+    'guard access_ok 4.14 di kpm.c')
+
+# 4. dispatch.c: fungsi alokasi array zeroed itu tidak ada di 4.14.
+#    Ganti kcalloc: count dibatasi KSU_LOOKUP_SYMBOLS_MAX = 1024,
+#    maks 8 KB, kmalloc cukup. Free-nya pakai kvfree (tetap benar
+#    untuk pointer kmalloc).
+#    (CATATAN: komentar di bawah sengaja TIDAK menyebut nama fungsi
+#    lama, karena verifikasi grep di bawah akan gagal kalau ada.)
+patch('KernelSU/kernel/supercall/dispatch.c',
+    '    names = kvcalloc(cmd.count, sizeof(*names), GFP_KERNEL);\n'
+    '    addrs = kvcalloc(cmd.count, sizeof(*addrs), GFP_KERNEL);',
+    '    /* fungsi alokasi array zeroed itu tidak ada di 4.14; maks 1024 entri x 8 byte = 8 KB, kcalloc cukup */\n'
+    '    names = kcalloc(cmd.count, sizeof(*names), GFP_KERNEL);\n'
+    '    addrs = kcalloc(cmd.count, sizeof(*addrs), GFP_KERNEL);',
+    'kcalloc di dispatch.c')
+
+# 5. rules.c: 'pol' dan 'old_pol' cuma dipakai di cabang kernel
+#    >= 5.10; di 4.14 mereka unused dan build ini -Werror.
+patch('KernelSU/kernel/selinux/rules.c',
+    '    struct selinux_policy *pol, *old_pol;\n    struct policydb *db;',
+    '#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n'
+    '    struct selinux_policy *pol, *old_pol;\n'
+    '#endif\n'
+    '    struct policydb *db;',
+    'guard pol/old_pol di rules.c')
+PY
+# Verifikasi: tidak ada pemakaian static_call lain yang butuh header
+# itu, dan tidak ada lagi kvcalloc di tree Nova.
+grep -n -A1 -B1 'static_call.h' KernelSU/kernel/kernel_includes.h
+if grep -rn 'static_call\|STATIC_CALL' KernelSU/kernel/ --include='*.c' --include='*.h' | grep -v 'kernel_includes.h'; then
+  echo "ERROR: ada pemakaian static_call di luar kernel_includes.h — guard saja tidak cukup" >&2
+  exit 1
+fi
+if grep -rn 'kvcalloc' KernelSU/kernel/ --include='*.c' --include='*.h'; then
+  echo "ERROR: masih ada kvcalloc di tree Nova" >&2
+  exit 1
+fi
+echo "[+] Backport fixes Nova 4.14 OK"
+
+# ==========================================
+# TAHAP 1c: Verifikasi manual hook (sudah nempel di tree) +
+# hapus ret_hook newfstat/fstat64 (tidak ada di Nova)
+# ==========================================
+echo "[+] Verifikasi manual hook yang sudah ada di tree..."
+cd "$KERNEL_ROOT"
+# Hook-hook ini nempel di tree sejak era ReSukiSU dan nama fungsinya
+# SAMA dengan yang Nova sediakan — jadi tidak perlu dipasang ulang.
+grep -q 'ksu_handle_execveat' fs/exec.c || { echo "ERROR: hook execve tidak ada di fs/exec.c" >&2; exit 1; }
+grep -q 'ksu_handle_faccessat' fs/open.c || { echo "ERROR: hook faccessat tidak ada di fs/open.c" >&2; exit 1; }
+grep -q 'ksu_handle_stat' fs/stat.c || { echo "ERROR: hook newfstatat tidak ada di fs/stat.c" >&2; exit 1; }
+grep -q 'ksu_handle_sys_reboot' kernel/reboot.c || { echo "ERROR: hook reboot tidak ada di kernel/reboot.c" >&2; exit 1; }
+echo "[+] Hook execve/faccessat/newfstatat/reboot ADA di tree."
+
+# TAPI: fs/stat.c tree ini juga memanggil ksu_handle_newfstat_ret
+# dan ksu_handle_fstat64_ret — dua fungsi itu TIDAK ADA di Nova
+# v3.0.0 (dicek di clone builtin commit 4bec532 + GitHub code
+# search: 0 hasil). Kalau dibiarkan, build gagal di LINK vmlinux
+# (undefined reference — persis kernelworkspaces run #7).
+# Hook ret itu cuma dibutuhkan Android 16+, HP ini Android 13.
+# Hapus blok #if...#endif yang mengandung kedua fungsi itu.
+python3 - <<'PY'
+from pathlib import Path
+import re
+
+p = Path('fs/stat.c')
+text = p.read_text()
+for func in ('ksu_handle_newfstat_ret', 'ksu_handle_fstat64_ret'):
+    # Hapus SEMUA blok #if...#endif yang mengandung fungsi ini —
+    # ada dua per fungsi: satu blok deklarasi extern, satu blok
+    # pemanggilan. Satu kali subn() tidak cukup (diuji di file
+    # fs/stat.c asli: sekali hapus cuma kena blok extern, call-nya
+    # ketinggalan dan link tetap gagal).
+    pattern = re.compile(
+        r'#if[^\n]*\n(?:(?!#endif).*\n)*?.*' + re.escape(func) + r'.*\n(?:(?!#endif).*\n)*?#endif[^\n]*\n',
+        re.MULTILINE)
+    removed = 0
+    while func in text:
+        new_text, n = pattern.subn('', text, count=1)
+        if n == 0:
+            raise SystemExit(f'fs/stat.c: {func} masih ada tapi bloknya tidak ketemu polanya — cek manual')
+        text = new_text
+        removed += 1
+    if removed:
+        print(f'fs/stat.c: {removed} blok {func} dihapus')
     else:
-        skip(p, "semua sudah ada")
+        print(f'fs/stat.c: {func} sudah tidak ada, skip')
+p.write_text(text)
+PY
+if grep -q 'ksu_handle_newfstat_ret\|ksu_handle_fstat64_ret' fs/stat.c; then
+  echo "ERROR: ret_hook newfstat/fstat64 masih ada di fs/stat.c" >&2
+  exit 1
+fi
+echo "[+] ret_hook newfstat/fstat64 sudah dihapus dari fs/stat.c."
 
-
-# --------------------------------------------------------------- fdinfo.c
-def fix_fdinfo():
-    p = "fs/notify/fdinfo.c"
-    if os.path.exists(os.path.join(root, p + ".rej")):
-        rm_rej(p)
-        skip(p, "hook sembunyikan inotify fdinfo dilewati (tidak kritikal, pola 4.14 beda)")
-
-
-for fn in (fix_namei, fix_task_mmu, fix_cmdline, fix_readdir, fix_namespace, fix_fdinfo):
-    try:
-        fn()
-    except Exception as e:
-        fail(fn.__name__, "exception: %r" % (e,))
-
-print("\n".join(log))
-sys.exit(1 if bad else 0)
-PYEOF
-
-    find . -name '*.rej' -not -path './out/*' > /tmp/rej.list
-    if [ -s /tmp/rej.list ]; then
-        echo "[!] HUNK GAGAL. Build dihentikan biar tidak buang waktu."
-        cat /tmp/rej.list
-        while read -r r; do echo "----- $r -----"; cat "$r"; done < /tmp/rej.list
-        exit 1
-    fi
-
-    echo "[+] Versi SuSFS di kernel:"
-    grep -rn "SUSFS_VERSION" include/linux/susfs*.h 2>/dev/null | head -5 || true
+# ==========================================
+# TAHAP 1d: path_umount (sudah ada di tree — backport cuma fallback)
+# ==========================================
+echo "[+] Cek path_umount di fs/namespace.c..."
+cd "$KERNEL_ROOT"
+if grep -q 'int path_umount' fs/namespace.c; then
+  echo "[+] path_umount sudah ada di tree, tidak perlu backport."
+else
+  echo "[!] path_umount tidak ada — pasang backport dari kernelsu.org."
+  python3 - <<'PY'
+from pathlib import Path
+path = Path('fs/namespace.c')
+text = path.read_text()
+anchor = "/*\n * Now umount can handle mount points as well as block devices."
+if anchor not in text:
+    raise SystemExit('Anchor untuk path_umount tidak ditemukan di fs/namespace.c — patch manual, tree ini beda layout')
+patch = '''static int can_umount(const struct path *path, int flags)
+{
+\tstruct mount *mnt = real_mount(path->mnt);
++
+\tif (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+\t\treturn -EINVAL;
++
+\tif (!may_mount())
+\t\treturn -EPERM;
++
+\tif (path->dentry != path->mnt->mnt_root)
+\t\treturn -EINVAL;
++
+\tif (!check_mnt(mnt))
+\t\treturn -EINVAL;
++
+\tif (mnt->mnt.mnt_flags & MNT_LOCKED)
+\t\treturn -EINVAL;
++
+\tif (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
+\t\treturn -EPERM;
++
+\treturn 0;
++}
++
++int path_umount(struct path *path, int flags)
++{
+\tstruct mount *mnt = real_mount(path->mnt);
+\tint ret;
++
+\tret = can_umount(path, flags);
+\tif (!ret)
+\t\tret = do_umount(mnt, flags);
++
+\t/* we mustn't call path_put() as that would clear mnt_expiry_mark */
+\tdput(path->dentry);
+\tmntput_no_expire(mnt);
+\treturn ret;
++}
++
+'''
+patch = '\n'.join(line[1:] if line.startswith('+') else line for line in patch.splitlines()) + '\n'
+path.write_text(text.replace(anchor, patch + anchor, 1))
+print('path_umount backport dimasukkan ke fs/namespace.c')
+PY
+  grep -q 'int path_umount' fs/namespace.c
+  grep -q 'static int can_umount' fs/namespace.c
+  echo "[+] path_umount backport OK"
 fi
 
 # ==========================================
 # TAHAP 2: Extract Kernel Component
 # ==========================================
-cd "$KERNEL_ROOT"
 echo "[+] Mengekstrak komponen sound/soc/sprd..."
 mkdir -p $KERNEL_ROOT/output
 if [ -d "$KERNEL_ROOT/sound/soc/sprd" ]; then
@@ -368,7 +324,7 @@ export CROSS_COMPILE="$TOOLCHAIN_DIR/gcc-14.3/bin/aarch64-none-linux-gnu-"
 export CROSS_COMPILE_ARM32="$TOOLCHAIN_DIR/gcc-14.3/bin/arm-none-linux-gnueabihf-"
 
 # ==========================================
-# TAHAP 4: Konfigurasi & Build Kernel
+# TAHAP 4: Konfigurasi & Build Kernel (SukiSU Nova)
 # ==========================================
 cd "$KERNEL_ROOT"
 CFG="$KERNEL_ROOT/out/.config"
@@ -376,89 +332,36 @@ CFG="$KERNEL_ROOT/out/.config"
 echo "[+] Melakukan konfigurasi kernel dengan $DEFCONFIG..."
 make -C $KERNEL_ROOT O=$KERNEL_ROOT/out ARCH=$ARCH CC=$CC LD=ld.lld $DEFCONFIG
 
-# ---- BakaSU: MANUAL HOOK saja (tanpa opsi AUTO_*; setuid/read/input sudah manual di source) ----
-echo "[+] Mengaktifkan BakaSU manual hook..."
+# ---- SukiSU Nova: core + KALLSYMS wajib non-GKI.
+# JANGAN enable KSU_MANUAL_HOOK / KSU_TRACEPOINT_HOOK — sudah
+# tidak ada di SukiSU Nova. Hook-nya sudah nempel di tree (TAHAP 1c).
+# KPM dimatikan (butuh kernel 64-bit + KernelPatch, bukan target ini).
+# SUSFS DIMATIKAN: Nova v3.0.0 butuh fungsi SUSFS yang baru ada di
+# versi > v1.5.5, sedangkan 4.14 cuma ada v1.5.5.
+echo "[+] Mengaktifkan SukiSU Nova (SUSFS mati — Nova butuh SUSFS > v1.5.5)..."
 scripts/config --file "$CFG" \
     -e KSU \
-    -d KSU_TRACEPOINT_HOOK \
-    -e KSU_MANUAL_HOOK \
-    -e KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
-    -e KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
-    -e KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
-    -e KALLSYMS_ALL
+    -e KALLSYMS \
+    -e KALLSYMS_ALL \
+    -d KPM \
+    -d KSU_SUSFS
 
 # ---- Nama kernel ----
-LV="$LOCALVERSION_BASE"
-[ "$ENABLE_SUSFS" = "1" ] && LV="$LV-SUSFS"
-LV="$LV-@masalek"
-scripts/config --file "$CFG" --set-str LOCALVERSION "$LV" -d LOCALVERSION_AUTO
-echo "[+] LOCALVERSION: $LV"
+scripts/config --file "$CFG" --set-str LOCALVERSION "-Nova-@masalek" -d LOCALVERSION_AUTO
+echo "[+] LOCALVERSION: -Nova-@masalek"
 
-if [ "$ENABLE_SUSFS" = "1" ]; then
-    echo "[+] Mengaktifkan SuSFS (fitur inti saja)..."
-    # AKTIF  : SUS_PATH, TRY_UMOUNT (+ SUS_MOUNT kalau SUSFS_SUS_MOUNT=1)
-    # NONAKTIF sengaja: SUS_SU (tidak didukung non-GKI), ENABLE_LOG, OPEN_REDIRECT, SUS_MAP, SUS_KSTAT, SPOOF_*
-    #                   dan opsi *REORDER* (bikin bootloop di non-GKI)
-    scripts/config --file "$CFG" \
-        -e KSU_SUSFS \
-        -e KSU_SUSFS_SUS_PATH \
-        -e KSU_SUSFS_TRY_UMOUNT \
-        -d KSU_SUSFS_SUS_SU \
-        -d KSU_SUSFS_ENABLE_LOG \
-        -d KSU_SUSFS_OPEN_REDIRECT \
-        -d KSU_SUSFS_SUS_MAP \
-        -d KSU_SUSFS_SUS_KSTAT \
-        -d KSU_SUSFS_SPOOF_UNAME \
-        -d KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-
-    # SUS_MOUNT di patch ini membawa logika reorder mnt_id (dilaporkan bikin bootloop di non-GKI)
-    if [ "$SUSFS_SUS_MOUNT" = "1" ]; then
-        scripts/config --file "$CFG" -e KSU_SUSFS_SUS_MOUNT
-    else
-        scripts/config --file "$CFG" -d KSU_SUSFS_SUS_MOUNT
-    fi
-fi
-
-make -C $KERNEL_ROOT O=$KERNEL_ROOT/out ARCH=$ARCH CC=$CC LD=ld.lld olddefconfig
-
-# Pengaman bootloop: kalau ada opsi *REORDER* aktif, matikan
-for sym in $(grep -E "^CONFIG_KSU_SUSFS.*REORDER.*=y" "$CFG" 2>/dev/null | sed -E 's/^CONFIG_([A-Za-z0-9_]+)=y/\1/'); do
-    echo "[!] Mematikan opsi berisiko bootloop: $sym"
-    scripts/config --file "$CFG" -d "$sym"
-done
 make -C $KERNEL_ROOT O=$KERNEL_ROOT/out ARCH=$ARCH CC=$CC LD=ld.lld olddefconfig
 
 echo "[+] Config KSU aktif:"
 grep -i "CONFIG_KSU" "$CFG" || echo "[!] CONFIG_KSU tidak ada di .config"
 
-if ! grep -q '^CONFIG_KSU_MANUAL_HOOK=y' "$CFG"; then
-    echo "[!] CONFIG_KSU_MANUAL_HOOK tidak aktif setelah olddefconfig, hentikan."
-    exit 1
-fi
-
-if [ "$ENABLE_SUSFS" = "1" ]; then
-    echo "[+] Verifikasi SuSFS..."
-    if ! grep -q '^CONFIG_KSU_SUSFS=y' "$CFG"; then
-        echo "[!] CONFIG_KSU_SUSFS TIDAK AKTIF setelah olddefconfig."
-        echo "    Kemungkinan: bentrok dengan KSU_MANUAL_HOOK atau simbol tidak ada di Kconfig BakaSU."
-        echo "===== Kconfig BakaSU: SUSFS & hook mode ====="
-        grep -n -B2 -A14 "config KSU_SUSFS\b\|config KSU_MANUAL_HOOK\|^choice\|^endchoice" \
-            "$KERNEL_ROOT/KernelSU/kernel/Kconfig" | head -200 || true
-        echo "===== SuSFS di .config ====="
-        grep -n "KSU_SUSFS\|KSU_MANUAL_HOOK" "$CFG" || echo "(tidak ada)"
-        exit 1
-    fi
-    CHK="KSU_SUSFS_SUS_PATH KSU_SUSFS_TRY_UMOUNT"
-    [ "$SUSFS_SUS_MOUNT" = "1" ] && CHK="$CHK KSU_SUSFS_SUS_MOUNT"
-    for s in $CHK; do
-        grep -q "^CONFIG_${s}=y" "$CFG" && echo "    [ok] $s" || echo "    [--] $s tidak aktif (simbol mungkin beda nama/versi)"
-    done
-    if grep -q '^CONFIG_KSU_SUSFS_SUS_SU=y' "$CFG"; then
-        echo "[!] SUS_SU aktif, tidak didukung non-GKI. Hentikan."
-        exit 1
-    fi
-    echo "[+] Semua opsi SuSFS di .config:"
-    grep -n "KSU_SUSFS" "$CFG" || true
+# Fail fast kalau config inti hilang setelah olddefconfig.
+grep -qx 'CONFIG_KSU=y' "$CFG" || { echo 'CONFIG_KSU=y hilang setelah olddefconfig' >&2; exit 1; }
+grep -qx 'CONFIG_KALLSYMS=y' "$CFG" || { echo 'CONFIG_KALLSYMS=y hilang' >&2; exit 1; }
+grep -qx 'CONFIG_KALLSYMS_ALL=y' "$CFG" || { echo 'CONFIG_KALLSYMS_ALL=y hilang' >&2; exit 1; }
+if grep -qx 'CONFIG_KSU_SUSFS=y' "$CFG"; then
+  echo 'CONFIG_KSU_SUSFS=y aktif — ini salah di build Nova ini, SUSFS harus mati' >&2
+  exit 1
 fi
 
 echo "[+] Memulai kompilasi Kernel Image..."
