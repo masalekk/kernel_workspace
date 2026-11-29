@@ -32,6 +32,20 @@ set -e
 #     (itu yang bikin link error di kernelworkspaces run #7).
 #   - path_umount SUDAH ADA di fs/namespace.c tree ini — jadi
 #     backport cuma fallback kalau suatu hari hilang.
+#   - TAHAP 1e (fix 2026-11-29, run #32 SUDAH boot tapi modul
+#     mati): tree ini TIDAK PUNYA hook vfs_read/fstat. Nova
+#     menyediakan handler ksu_handle_vfs_read /
+#     ksu_handle_vfs_fstat di kernel/runtime/ksud.c, tapi tidak
+#     ada yang memanggilnya — handler itu cuma dipanggil dari
+#     hook manual di fs/read_write.c dan fs/stat.c. Tanpa hook
+#     ini kernel tidak menyisipkan perintah KSU ke init.rc, jadi
+#     init tidak pernah menjalankan "/data/adb/ksud post-fs-data",
+#     ksud userspace tidak jalan, modul tidak pernah di-mount
+#     (ZygiskNext "not installed", Zygisk bawaan "reboot
+#     required" terus) — sementara su JALAN karena hook execve
+#     tidak butuh rc injection. TAHAP 1e memasang hook
+#     vfs_read di fs/read_write.c + hook fstat di newfstat /
+#     fstat64 / compat-newfstat di fs/stat.c.
 #   - LOCALVERSION "-Nova-@masalek" supaya kernelnya gampang
 #     dibedakan dari build ReSukiSU.
 # ============================================================================
@@ -276,6 +290,96 @@ PY
   grep -q 'static int can_umount' fs/namespace.c
   echo "[+] path_umount backport OK"
 fi
+
+# ==========================================
+# TAHAP 1e: Hook vfs_read + fstat (init.rc injection)
+# ==========================================
+# TEMUAN 2026-11-29 (dari baca source Nova builtin commit 4bec532):
+# - Nova menyediakan handler ksu_handle_vfs_read /
+#   ksu_handle_vfs_fstat di kernel/runtime/ksud.c, tapi TIDAK ADA
+#   yang memanggilnya di source Nova — handler itu cuma dipanggil
+#   dari hook manual di kernel tree (fs/read_write.c, fs/stat.c).
+# - Tree kernel_workspace ini TIDAK PUNYA hook itu (dicek langsung
+#   di fs/read_write.c: tidak ada satupun baris "ksu").
+# - Tanpa hook ini, kernel tidak pernah menyisipkan perintah KSU ke
+#   init.rc, jadi init tidak pernah menjalankan "/data/adb/ksud
+#   post-fs-data" -> ksud userspace tidak pernah jalan -> modul
+#   tidak pernah di-mount (ZygiskNext "not installed", Zygisk
+#   bawaan "reboot required" terus). Sementara su JALAN karena hook
+#   execve (yang ada di tree) tidak butuh rc injection. Ini
+#   menjelaskan SEMUA gejala di HP run #32: manager Working,
+#   superuser OK, modul mati, tanpa error di dmesg.
+# Pasang 2 hook:
+#  (1) ksu_handle_vfs_read di vfs_read() fs/read_write.c — saat
+#      init membaca init.rc, kernel menukar file_operations-nya
+#      dengan proxy yang menambahkan perintah KSU ke isi file.
+#  (2) ksu_handle_vfs_fstat di newfstat/fstat64/compat-newfstat
+#      fs/stat.c — menaikkan st_size init.rc sebesar panjang
+#      perintah KSU, supaya init membaca file sampai habis (init
+#      membaca sebesar st_size).
+echo "[+] Pasang hook vfs_read + fstat (init.rc injection)..."
+cd "$KERNEL_ROOT"
+python3 - <<'PY'
+from pathlib import Path
+
+# --- (1) vfs_read hook di fs/read_write.c ---
+p = Path('fs/read_write.c')
+text = p.read_text()
+anchor = """ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+{
+\tssize_t ret;
+"""
+hook = anchor + """#ifdef CONFIG_KSU
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+\textern int ksu_handle_vfs_read(struct file **, char __user **, size_t *, loff_t **);
+\tksu_handle_vfs_read(&file, &buf, &count, &pos);
+#pragma GCC diagnostic pop
+#endif
+"""
+if 'ksu_handle_vfs_read' in text:
+    print('fs/read_write.c: hook vfs_read sudah ada, skip')
+elif anchor not in text:
+    raise SystemExit('Anchor vfs_read tidak ditemukan di fs/read_write.c — patch manual, tree ini beda layout')
+else:
+    p.write_text(text.replace(anchor, hook, 1))
+    print('fs/read_write.c: hook vfs_read dipasang')
+
+# --- (2) fstat hook di fs/stat.c (newfstat, fstat64, compat newfstat) ---
+p = Path('fs/stat.c')
+text = p.read_text()
+hook_fstat = """#ifdef CONFIG_KSU
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+\textern void ksu_handle_vfs_fstat(int, loff_t *);
+\tksu_handle_vfs_fstat(fd, &stat.size);
+#pragma GCC diagnostic pop
+#endif
+"""
+targets = [
+    'SYSCALL_DEFINE2(newfstat, unsigned int, fd, struct stat __user *, statbuf)',
+    'SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)',
+    'COMPAT_SYSCALL_DEFINE2(newfstat, unsigned int, fd,',
+]
+for target in targets:
+    idx = text.find(target)
+    if idx < 0:
+        raise SystemExit(f'Fungsi {target[:40]}... tidak ditemukan di fs/stat.c — patch manual')
+    needle = '\tint error = vfs_fstat(fd, &stat);'
+    j = text.find(needle, idx)
+    if j < 0:
+        raise SystemExit(f'Anchor vfs_fstat tidak ditemukan setelah {target[:40]}... — patch manual')
+    insert_at = j + len(needle)
+    if 'ksu_handle_vfs_fstat(fd, &stat.size);' in text[idx:insert_at + 800]:
+        print(f'fs/stat.c: hook fstat sudah ada setelah {target[:30]}..., skip')
+        continue
+    text = text[:insert_at] + '\n' + hook_fstat + text[insert_at:]
+    print(f'fs/stat.c: hook fstat dipasang ({target[:30]}...)')
+p.write_text(text)
+PY
+grep -q 'ksu_handle_vfs_read' fs/read_write.c || { echo "ERROR: hook vfs_read tidak terpasang" >&2; exit 1; }
+grep -q 'ksu_handle_vfs_fstat' fs/stat.c || { echo "ERROR: hook fstat tidak terpasang" >&2; exit 1; }
+echo "[+] Hook vfs_read + fstat OK"
 
 # ==========================================
 # TAHAP 2: Extract Kernel Component
