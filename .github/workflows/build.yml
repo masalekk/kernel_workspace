@@ -11,11 +11,11 @@ jobs:
       - name: Checkout Source Kernel
         uses: actions/checkout@v4
 
-      - name: Swap KernelSU -> BakaSU
+      - name: Swap KernelSU -> SukiSU Nova
         run: |
           ls -la drivers/ | grep -i kernelsu || true
           rm -rf KernelSU
-          git clone --depth=1 https://github.com/ReSukiSU/ReSukiSU.git KernelSU
+          git clone --depth=1 --branch builtin https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
           git -C KernelSU log -1 --oneline
           ls -la drivers/kernelsu/ | head
 
@@ -79,5 +79,5 @@ jobs:
       - name: Upload Hasil Jadi
         uses: actions/upload-artifact@v4
         with:
-          name: Hasil-Kernel-Sprd
+          name: Hasil-Kernel-Sprd-Nova
           path: ${{ github.workspace }}/output_artifacts/*
