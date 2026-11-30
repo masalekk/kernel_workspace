@@ -13,6 +13,8 @@ set -e
 #   - SUSFS NYALA (v1.5.5, 2026-11-30, TAHAP 1a): susfs4ksu
 #     kernel-4.14 diintegrasikan — patch 50_add_susfs + 7 hunk
 #     yang diperbaiki manual (tree Samsung beda dari AOSP 4.14)
+#     + fix bug patch upstream: fanotify_fdinfo jadi 3-arg
+#     (run #34 gagal karena patch lupa mengubahnya, 2026-11-30)
 #     + stub 9 fungsi Nova yang tidak ada di v1.5.5 + perbaikan
 #     panggilan API v1.x (dispatch mengoper *arg, bukan arg).
 #     Sub-fitur yang tidak ada di v1.5.5 dimatikan: ENABLE_LOG,
@@ -304,6 +306,34 @@ patch('fs/notify/fdinfo.c',
       '\t\t\t   mask, mark->ignored_mask);\n',
       'spoof inotify fdinfo')
 
+# --- 5b. fs/notify/fdinfo.c: fanotify_fdinfo 3-arg (bug patch upstream) ---
+# Patch SUSFS mengubah show_fdinfo jadi callback 3-arg (m, mark, file)
+# kalau SUS_MOUNT nyala, dan inotify_fdinfo diubah jadi 3-arg — tapi
+# fanotify_fdinfo TIDAK disentuh sama sekali oleh patch (tidak ada
+# satupun kemunculan "fanotify_fdinfo" di 50_add_susfs...patch).
+# Akibatnya build run #34 gagal: show_fdinfo(m, f, fanotify_fdinfo)
+# mengoper fungsi 2-arg ke parameter 3-arg (-Werror). Perbaiki di sini,
+# mirror gaya patch untuk inotify_fdinfo.
+patch('fs/notify/fdinfo.c',
+      'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n'
+      '{\n'
+      '\tunsigned int mflags = 0;\n',
+      '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+      'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark, struct file *file)\n'
+      '#else\n'
+      'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n'
+      '#endif\n'
+      '{\n'
+      '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+      '\t(void)file;\n'
+      '#endif\n'
+      '\tunsigned int mflags = 0;\n',
+      'fanotify_fdinfo 3-arg (fix bug patch SUSFS)')
+
+# Verifikasi: fanotify_fdinfo harus 3-arg setelah fix di atas.
+if 'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark, struct file *file)' not in Path('fs/notify/fdinfo.c').read_text():
+    raise SystemExit('fs/notify/fdinfo.c: fanotify_fdinfo 3-arg tidak terpasang')
+
 # --- 6. fs/proc/cmdline.c hunk #1: spoof /proc/cmdline ---
 # Samsung pakai seq_puts/seq_putc, bukan seq_printf("%s\\n").
 patch('fs/proc/cmdline.c',
@@ -387,7 +417,8 @@ grep -q 'susfs_spoof_cmdline_or_bootconfig' fs/proc/cmdline.c || { echo "ERROR: 
 [ "$(grep -c 'susfs_sus_ino_for_filldir64(ino)' fs/readdir.c)" = 4 ] || { echo "ERROR: cek sus di readdir.c tidak lengkap (mau 4)" >&2; exit 1; }
 grep -q 'susfs_task_state' include/linux/sched.h || { echo "ERROR: susfs_task_state tidak ada di sched.h" >&2; exit 1; }
 grep -q 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' fs/Makefile || { echo "ERROR: susfs.o tidak ada di fs/Makefile" >&2; exit 1; }
-echo "[+] Patch SUSFS 1.5.5 OK (termasuk 7 hunk yang diperbaiki manual)."
+grep -q 'static void fanotify_fdinfo(struct seq_file \*m, struct fsnotify_mark \*mark, struct file \*file)' fs/notify/fdinfo.c || { echo "ERROR: fanotify_fdinfo 3-arg tidak terpasang" >&2; exit 1; }
+echo "[+] Patch SUSFS 1.5.5 OK (termasuk 7 hunk yang diperbaiki manual + fix fanotify_fdinfo 3-arg)."
 
 # --- Perbaiki kode Nova untuk SUSFS 1.5.5 (stub + panggilan API) ---
 cd "$KERNEL_ROOT/KernelSU"
