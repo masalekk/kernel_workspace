@@ -22,6 +22,13 @@ set -e
 #     sus_mount, sus_kstat, spoof_uname, spoof_cmdline,
 #     open_redirect, hide_symbols, sus_overlayfs (opsi baru
 #     di Kconfig Nova).
+#     + fix panic run #36 (2026-11-30): Nova mengganti signature
+#     ksu_handle_stat/faccessat jadi struct filename ** saat
+#     SUSFS=y, sedangkan tree ini memanggilnya dengan user-pointer
+#     -> panic 0.575s di unpack initramfs (ksu_handle_stat+0x20).
+#     fix-nova.py section 6 mematikan blok SUSFS di sucompat.c/h
+#     supaya API user-pointer (#else) yang ke-compile, sama seperti
+#     run #32/#33 yang boot normal.
 #   - Backport fixes Nova di kernel 4.14 (TAHAP 1b, sudah
 #     terbukti di repo kernelworkspaces run #8 yang sukses):
 #     guard static_call.h, guard KSU_NO_PREINIT, access_ok 3-arg,
@@ -684,6 +691,42 @@ patch('kernel/sulog/event.c',
       'ksu_strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));',
       'fix strncpy_from_user_nofault di sulog/event.c')
 
+# ============ 6. sucompat.c/h: paksa API user-pointer (tree pakai hook gaya lama) ============
+# ROOT CAUSE panic run #36 (2026-11-30): Nova mengganti signature
+# ksu_handle_stat/faccessat tergantung CONFIG_KSU_SUSFS:
+#  - SUSFS=y  -> struct filename **   (blok #ifdef CONFIG_KSU_SUSFS)
+#  - SUSFS=n  -> const char __user ** (blok #else)
+# Tree kernel_workspace memanggil keduanya dengan user-pointer
+# (fs/stat.c:179, fs/open.c:384), jadi cocok HANYA dengan blok #else.
+# Di run #32/#33 (SUSFS off) blok #else yang ke-compile dan boot normal.
+# Di run #36 (SUSFS on) blok SUSFS yang ke-compile: stat pertama saat
+# unpack initramfs (vfs_statx <- do_name <- unpack_to_rootfs) membaca
+# string filename sebagai struct filename * -> pointer sampah
+# (alamat 0x30000000766564, isinya ASCII) -> panic 0.575s:
+# "Unable to handle kernel paging request", ksu_handle_stat+0x20.
+# Perbaikan: matikan blok SUSFS di sucompat.c DAN sucompat.h (keduanya
+# pakai guard yang sama), supaya blok #else yang ke-compile. Aman:
+#  - ksu_handle_execveat ada di kedua blok dengan signature yang sama
+#    (struct filename **), dan tree memanggilnya begitu.
+#  - ksu_handle_execveat_init / ksu_handle_post_execveat_sucompat
+#    (hanya ada di blok SUSFS) tidak dipanggil siapa pun di luar
+#    sucompat.c, dan tidak dipanggil tree.
+#  - Tidak ada pemanggil internal Nova untuk ksu_handle_stat/faccessat.
+patch('kernel/feature/sucompat.c',
+      '#ifdef CONFIG_KSU_SUSFS\n',
+      '/* 2026-11-30: blok SUSFS di bawah ini DIMATIKAN (lihat penjelasan\n'
+      ' * di fix-nova.py section 6). Tree ini memanggil ksu_handle_stat /\n'
+      ' * ksu_handle_faccessat dengan user-pointer; blok ini memakai\n'
+      ' * struct filename ** dan bikin panic saat unpack initramfs. */\n'
+      '#if 0 /* sucompat SUSFS block disabled, use #else user-pointer API */\n',
+      'matikan blok SUSFS di sucompat.c (paksa API user-pointer)')
+patch('kernel/feature/sucompat.h',
+      '#ifdef CONFIG_KSU_SUSFS\n',
+      '/* 2026-11-30: lihat fix-nova.py section 6 — blok SUSFS dimatikan,\n'
+      ' * pakai deklarasi user-pointer di blok #else. */\n'
+      '#if 0 /* sucompat SUSFS block disabled, use #else user-pointer API */\n',
+      'matikan blok SUSFS di sucompat.h (paksa API user-pointer)')
+
 print('Semua fix Nova selesai.')
 PY
 # Verifikasi stub + perbaikan panggilan + opsi Kconfig baru.
@@ -693,6 +736,8 @@ grep -q 'int susfs_add_sus_avd_allowed_by_type(u32 s_type' kernel/selinux/sepoli
 grep -q 'config KSU_SUSFS_SUS_OVERLAYFS' kernel/Kconfig || { echo "ERROR: opsi SUS_OVERLAYFS tidak ada di Kconfig" >&2; exit 1; }
 grep -q 'define SUSFS_MAGIC 0xFAFAFAFA' kernel/supercall/dispatch.c || { echo "ERROR: define SUSFS_MAGIC tidak ada di dispatch.c" >&2; exit 1; }
 grep -Fq 'ksu_strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));' kernel/sulog/event.c || { echo "ERROR: fix strncpy di sulog/event.c tidak terpasang" >&2; exit 1; }
+grep -Fq '#if 0 /* sucompat SUSFS block disabled' kernel/feature/sucompat.c || { echo "ERROR: blok SUSFS sucompat.c tidak dimatikan" >&2; exit 1; }
+grep -Fq '#if 0 /* sucompat SUSFS block disabled' kernel/feature/sucompat.h || { echo "ERROR: blok SUSFS sucompat.h tidak dimatikan" >&2; exit 1; }
 echo "[+] Compat Nova untuk SUSFS 1.5.5 OK"
 cd "$KERNEL_ROOT"
 
