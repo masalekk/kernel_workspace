@@ -53,6 +53,11 @@ set -e
 #     out-of-tree (TAHAP 5, wireguard-linux-compat v1.0.20220627).
 #     SUSFS tetap mati (alasan di atas; run #36/#38 bootloop).
 #     Jebakan 4.14 + cara verifikasi ada di komentar TAHAP 4/5.
+#   - TAHAP 4a (fix run #39, 2026-11-30): tcp_bbr.c tree ini
+#     kehilangan definisi bbr_min_tso_segs() (campuran BBR lama +
+#     baru) — BBR tidak pernah di-compile sebelum smooth pack,
+#     jadi baru ketahuan saat TCP_CONG_BBR=y. b.sh menyisipkan
+#     definisi mainline 4.14 sebelum kompilasi.
 # ============================================================================
 
 # ==========================================
@@ -520,6 +525,47 @@ if grep -qx 'CONFIG_DEFAULT_IOSCHED="bfq"' "$CFG"; then
   exit 1
 fi
 echo "[+] Smooth pack config OK (BFQ, zstd, BBR, FQ, KSM)"
+
+# ---- TAHAP 4a: Fix BBR — bbr_min_tso_segs() hilang di tcp_bbr.c ----
+#   Run #39 GAGAL compile net/ipv4/tcp_bbr.o:
+#     tcp_bbr.c:274: error: implicit declaration of function
+#     'bbr_min_tso_segs' [-Werror,-Wimplicit-function-declaration]
+#   Penyebab: bbr_tso_segs_goal() memanggil bbr_min_tso_segs(sk),
+#   tapi fungsi itu TIDAK ADA di file ini. Tree vendor ini campuran
+#   dua versi BBR: gaya lama (bbr_tso_segs_goal pakai
+#   bbr_min_tso_segs) + gaya baru (bbr_set_tso_segs_goal pakai
+#   bbr_min_tso_rate — yang ADA di line 131). BBR sebelumnya tidak
+#   pernah di-compile (TCP_CONG_BBR mati), jadi bug ini baru
+#   ketahuan saat smooth pack mengaktifkan BBR di run #39.
+#   Definisi di bawah diambil dari mainline 4.14: 1 segmen kalau
+#   pacing rate < bbr_min_tso_rate/8, 2 segmen kalau di atasnya —
+#   logika yang sama dengan yang sudah di-inline di
+#   bbr_set_tso_segs_goal(). Dicek: bbr_min_tso_segs adalah
+#   SATU-SATUNYA fungsi bbr_* yang dipakai tapi tidak didefinisikan
+#   di file ini.
+echo "[+] Fix BBR: tambah bbr_min_tso_segs() yang hilang di tcp_bbr.c..."
+cd "$KERNEL_ROOT"
+python3 - <<'PY'
+from pathlib import Path
+p = Path('net/ipv4/tcp_bbr.c')
+text = p.read_text()
+if 'static u32 bbr_min_tso_segs(struct sock *sk)' in text:
+    print('net/ipv4/tcp_bbr.c: bbr_min_tso_segs sudah ada, skip')
+else:
+    anchor = 'static u32 bbr_tso_segs_goal(struct sock *sk)'
+    if anchor not in text:
+        raise SystemExit('Anchor bbr_tso_segs_goal tidak ditemukan di net/ipv4/tcp_bbr.c — patch manual, tree ini beda layout')
+    fix = ('/* bbr_min_tso_segs() hilang di tree ini (campuran BBR lama +\n'
+           ' * baru); definisi dari mainline 4.14 — lihat TAHAP 4a di b.sh. */\n'
+           'static u32 bbr_min_tso_segs(struct sock *sk)\n'
+           '{\n'
+           '\treturn sk->sk_pacing_rate < (bbr_min_tso_rate >> 3) ? 1 : 2;\n'
+           '}\n\n')
+    p.write_text(text.replace(anchor, fix + anchor, 1))
+    print('net/ipv4/tcp_bbr.c: bbr_min_tso_segs ditambahkan')
+PY
+grep -q 'static u32 bbr_min_tso_segs(struct sock \*sk)' net/ipv4/tcp_bbr.c || { echo "ERROR: bbr_min_tso_segs tidak terpasang di tcp_bbr.c" >&2; exit 1; }
+echo "[+] Fix BBR tcp_bbr.c OK"
 
 echo "[+] Memulai kompilasi Kernel Image..."
 export KBUILD_BUILD_USER="masalek"
