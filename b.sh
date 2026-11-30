@@ -317,17 +317,19 @@ patch('fs/notify/fdinfo.c',
 patch('fs/notify/fdinfo.c',
       'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n'
       '{\n'
-      '\tunsigned int mflags = 0;\n',
+      '\tunsigned int mflags = 0;\n'
+      '\tstruct inode *inode;\n',
       '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
       'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark, struct file *file)\n'
       '#else\n'
       'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n'
       '#endif\n'
       '{\n'
+      '\tunsigned int mflags = 0;\n'
+      '\tstruct inode *inode;\n'
       '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
       '\t(void)file;\n'
-      '#endif\n'
-      '\tunsigned int mflags = 0;\n',
+      '#endif\n',
       'fanotify_fdinfo 3-arg (fix bug patch SUSFS)')
 
 # Verifikasi: fanotify_fdinfo harus 3-arg setelah fix di atas.
@@ -450,6 +452,22 @@ def patch(path, old, new, what, count=1):
 # __user (compiler.h/uaccess.h), task_lock (sched.h), strlen/strcmp
 # (string.h), TASK_STRUCT_NON_ROOT_USER_APP_PROC (susfs_def.h).
 stub = '''#ifdef CONFIG_KSU_SUSFS
+/* SUSFS 1.5.5 compat (2026-11-30): konstanta SUSFS 2.x yang tidak ada
+ * di susfs_def.h v1.5.5 tapi dipakai dispatch.c Nova. Nilai disalin
+ * dari susfs_def.h SUSFS 2.4.0 (skema penomoran sama dengan v1.5.5).
+ * Tanpa ini build gagal: 'use of undeclared identifier' (run #35). */
+#ifndef SUSFS_MAGIC
+#define SUSFS_MAGIC 0xFAFAFAFA
+#endif
+#ifndef CMD_SUSFS_ADD_SUS_PATH_LOOP
+#define CMD_SUSFS_ADD_SUS_PATH_LOOP 0x55553
+#endif
+#ifndef CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS
+#define CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS 0x55561
+#endif
+#ifndef CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING
+#define CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING 0x60010
+#endif
 /* SUSFS 1.5.5 compat (2026-11-30): Nova v3.0.0 memanggil fungsi SUSFS
  * yang baru ada di SUSFS > v1.5.5, sedangkan kernel 4.14 cuma ada
  * v1.5.5. Fungsi-fungsi di bawah ini tidak ada di v1.5.5:
@@ -655,6 +673,17 @@ patch('kernel/Kconfig',
       'config KSU_SUSFS_SUS_KSTAT\n',
       'tambah opsi KSU_SUSFS_SUS_OVERLAYFS di Kconfig')
 
+# ============ 5. sulog/event.c: strncpy_from_user_nofault tidak ada di 4.14 ============
+# Fungsi ini baru ada di kernel 5.8+. Nova sudah punya wrapper compat
+# ksu_strncpy_from_user_nofault (kernel_compat.h, dipakai event.c:81),
+# tapi ksu_sulog_flatten_argv (di dalam #ifdef CONFIG_KSU_SUSFS, jadi
+# baru ke-compile sekarang SUSFS nyala) memanggil fungsi aslinya —
+# build run #35 gagal: implicit declaration. Pakai wrapper-nya.
+patch('kernel/sulog/event.c',
+      'strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));',
+      'ksu_strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));',
+      'fix strncpy_from_user_nofault di sulog/event.c')
+
 print('Semua fix Nova selesai.')
 PY
 # Verifikasi stub + perbaikan panggilan + opsi Kconfig baru.
@@ -662,6 +691,8 @@ grep -q 'susfs_add_sus_path_loop(void __user \*\*user_info)' kernel/supercall/di
 grep -Fq 'susfs_add_sus_path((struct st_susfs_sus_path __user *)*arg);' kernel/supercall/dispatch.c || { echo "ERROR: fix panggilan susfs_add_sus_path tidak terpasang" >&2; exit 1; }
 grep -q 'int susfs_add_sus_avd_allowed_by_type(u32 s_type' kernel/selinux/sepolicy.c || { echo "ERROR: stub susfs di sepolicy.c tidak terpasang" >&2; exit 1; }
 grep -q 'config KSU_SUSFS_SUS_OVERLAYFS' kernel/Kconfig || { echo "ERROR: opsi SUS_OVERLAYFS tidak ada di Kconfig" >&2; exit 1; }
+grep -q 'define SUSFS_MAGIC 0xFAFAFAFA' kernel/supercall/dispatch.c || { echo "ERROR: define SUSFS_MAGIC tidak ada di dispatch.c" >&2; exit 1; }
+grep -Fq 'ksu_strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));' kernel/sulog/event.c || { echo "ERROR: fix strncpy di sulog/event.c tidak terpasang" >&2; exit 1; }
 echo "[+] Compat Nova untuk SUSFS 1.5.5 OK"
 cd "$KERNEL_ROOT"
 
