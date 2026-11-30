@@ -10,27 +10,12 @@ set -e
 #   - ReSukiSU diganti SukiSU Nova v3.0.0 branch builtin
 #     (git clone --depth 1 --branch builtin
 #      https://github.com/SukiSU-Nova/SukiSU-Nova.git)
-#   - SUSFS NYALA (v1.5.5, 2026-11-30, TAHAP 1a): susfs4ksu
-#     kernel-4.14 diintegrasikan — patch 50_add_susfs + 7 hunk
-#     yang diperbaiki manual (tree Samsung beda dari AOSP 4.14)
-#     + fix bug patch upstream: fanotify_fdinfo jadi 3-arg
-#     (run #34 gagal karena patch lupa mengubahnya, 2026-11-30)
-#     + stub 9 fungsi Nova yang tidak ada di v1.5.5 + perbaikan
-#     panggilan API v1.x (dispatch mengoper *arg, bukan arg).
-#     Sub-fitur yang tidak ada di v1.5.5 dimatikan: ENABLE_LOG,
-#     SUS_MAP, PRIORITY_UID_FILTER. Yang jalan: sus_path,
-#     sus_mount, sus_kstat, spoof_uname, spoof_cmdline,
-#     open_redirect, hide_symbols, sus_overlayfs (opsi baru
-#     di Kconfig Nova).
-#     + fix panic run #36 (2026-11-30): Nova mengganti signature
-#     ksu_handle_stat/faccessat jadi struct filename ** saat
-#     SUSFS=y, sedangkan tree ini memanggilnya dengan user-pointer
-#     -> panic 0.575s di unpack initramfs (ksu_handle_stat+0x20).
-#     fix-nova.py section 6 mengganti DUA fungsi itu di blok SUSFS
-#     dengan versi user-pointer (disalin dari blok #else beserta
-#     helper-nya) + menyamakan deklarasi di sucompat.h. Blok SUSFS
-#     tetap dipakai (percobaan mematikan seluruh blok gagal di run
-#     #37: API sulog + adb_root juga beralih dengan SUSFS).
+#   - SUSFS TETAP MATI: Nova v3.0.0 memanggil fungsi SUSFS yang
+#     baru ada di SUSFS > v1.5.5, sedangkan susfs4ksu buat 4.14
+#     cuma v1.5.5 (susfs_add_sus_path_loop,
+#     susfs_get_enabled_features, susfs_add_sus_avd_allowed_by_type
+#     dll. tidak ada di v1.5.5) — kalau KSU_SUSFS=y, build gagal
+#     di compile/link Nova. Root tetap jalan tanpa SUSFS.
 #   - Backport fixes Nova di kernel 4.14 (TAHAP 1b, sudah
 #     terbukti di repo kernelworkspaces run #8 yang sukses):
 #     guard static_call.h, guard KSU_NO_PREINIT, access_ok 3-arg,
@@ -63,6 +48,11 @@ set -e
 #     fstat64 / compat-newfstat di fs/stat.c.
 #   - LOCALVERSION "-Nova-@masalek" supaya kernelnya gampang
 #     dibedakan dari build ReSukiSU.
+#   - SMOOTH PACK (2026-11-30, base run #33 tanpa SUSFS):
+#     BFQ + zstd (zram) + BBR/FQ + KSM (TAHAP 4), WireGuard
+#     out-of-tree (TAHAP 5, wireguard-linux-compat v1.0.20220627).
+#     SUSFS tetap mati (alasan di atas; run #36/#38 bootloop).
+#     Jebakan 4.14 + cara verifikasi ada di komentar TAHAP 4/5.
 # ============================================================================
 
 # ==========================================
@@ -102,743 +92,6 @@ grep -q 'config KSU_SUSFS' "$KERNEL_ROOT/KernelSU/kernel/Kconfig" || {
   exit 1
 }
 echo "[+] config KSU_SUSFS ADA — builtin terpasang benar."
-
-# ==========================================
-# TAHAP 1a: Integrasi SUSFS 1.5.5 (susfs4ksu kernel-4.14)
-# ==========================================
-# SUSFS buat kernel 4.14 cuma ada v1.5.5, sedangkan Nova v3.0.0
-# memanggil fungsi SUSFS yang baru ada di > v1.5.5. Supaya build
-# dengan KSU_SUSFS=y bisa jalan, langkah ini:
-#  (1) clone susfs4ksu branch kernel-4.14, copy file susfs ke tree,
-#      apply patch 50_add_susfs_in_kernel-4.14.patch;
-#  (2) perbaiki 7 hunk yang `patch` tolak karena tree Samsung beda
-#      dari AOSP 4.14 (include tambahan Samsung, body fungsi beda,
-#      path_umount nempel di akhir namespace.c);
-#  (3) pasang stub + perbaiki panggilan API di kode Nova (dispatch.c,
-#      sepolicy.c, Kconfig) — lihat komentar di tiap blok.
-# Urutan penting: patch SUSFS dulu, baru TAHAP 1b/1c/1d/1e — patch
-# menyentuh fs/stat.c dan fs/namespace.c yang juga disentuh hook.
-# (Dites 2026-11-30 di clone lokal tree ini: patch 50_add_susfs
-#  7 hunk gagal, semua diperbaiki manual; 1c+1e tetap jalan setelah
-#  patch; semua simbol susfs_* ter-audit.)
-echo "[+] Integrasi SUSFS 1.5.5 (susfs4ksu kernel-4.14)..."
-cd "$KERNEL_ROOT"
-
-rm -rf "$KERNEL_ROOT/susfs4ksu"
-git clone --depth=1 --branch kernel-4.14 https://gitlab.com/simonpunk/susfs4ksu.git "$KERNEL_ROOT/susfs4ksu"
-echo "[+] susfs4ksu commit: $(git -C "$KERNEL_ROOT/susfs4ksu" rev-parse HEAD)"
-grep -q 'SUSFS_VERSION "v1.5.5"' "$KERNEL_ROOT/susfs4ksu/kernel_patches/include/linux/susfs.h" || {
-  echo "ERROR: susfs4ksu kernel-4.14 bukan v1.5.5 — cek branch" >&2
-  exit 1
-}
-
-cp "$KERNEL_ROOT/susfs4ksu/kernel_patches/fs/"* "$KERNEL_ROOT/fs/"
-cp "$KERNEL_ROOT/susfs4ksu/kernel_patches/include/linux/"* "$KERNEL_ROOT/include/linux/"
-echo "[+] File susfs disalin ke fs/ dan include/linux/."
-
-# patch -p1 mengembalikan exit 1 kalau ada hunk yang gagal — itu
-# diharapkan (7 hunk, sudah diketahui), jadi jangan biarkan set -e
-# membunuh script di sini. Fix manual di bawah menangani hunk yang
-# gagal; verifikasi setelahnya memastikan tidak ada .rej tersisa.
-patch -p1 < "$KERNEL_ROOT/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.14.patch" || true
-python3 - <<'PY'
-"""Manual fix for the 7 hunks of 50_add_susfs_in_kernel-4.14.patch that
-`patch` rejected against the Samsung kernel_workspace tree.
-Each fix mirrors the rejected hunk, adapted to Samsung's differing
-context (extra includes, different function bodies).
-Run from the kernel root. Fails loudly if an anchor is missing.
-"""
-import sys
-from pathlib import Path
-
-
-def patch(path, old, new, what):
-    p = Path(path)
-    text = p.read_text()
-    if new.strip() in text:
-        print(f'{path}: {what} sudah ada, skip')
-        return
-    if old not in text:
-        raise SystemExit(f'{path}: anchor untuk {what} tidak ditemukan')
-    p.write_text(text.replace(old, new, 1))
-    print(f'{path}: {what} dipasang')
-
-
-# --- 1. fs/namei.c hunk #1: include susfs_def.h ---
-# AOSP: uaccess.h lalu langsung "internal.h". Samsung: ada
-# <linux/avc_backtrace.h> di antaranya, jadi context patch gagal.
-patch('fs/namei.c',
-      '#include <linux/uaccess.h>\n#include <linux/avc_backtrace.h>\n',
-      '#include <linux/uaccess.h>\n'
-      '#if defined(CONFIG_KSU_SUSFS_SUS_PATH) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n'
-      '#include <linux/susfs_def.h>\n'
-      '#endif\n'
-      '#include <linux/avc_backtrace.h>\n',
-      'include susfs_def.h di namei.c')
-
-# --- 2. fs/namespace.c hunk #1 (bagian include) ---
-# AOSP: sched/task.h lalu langsung "pnode.h". Samsung: ada
-# <linux/fslog.h> di antaranya.
-patch('fs/namespace.c',
-      '#include <linux/sched/task.h>\n#include <linux/fslog.h>\n',
-      '#include <linux/sched/task.h>\n'
-      '#if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)\n'
-      '#include <linux/susfs_def.h>\n'
-      '#endif\n'
-      '#include <linux/fslog.h>\n',
-      'include susfs_def.h di namespace.c')
-
-# --- 3. fs/namespace.c hunk #1 (bagian deklarasi/IDA) ---
-patch('fs/namespace.c',
-      '#include "pnode.h"\n#include "internal.h"\n\n'
-      '/* Maximum number of mounts in a mount namespace */\n',
-      '#include "pnode.h"\n#include "internal.h"\n\n'
-      '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
-      'extern bool susfs_is_current_ksu_domain(void);\n'
-      'extern bool susfs_is_current_zygote_domain(void);\n'
-      '\n'
-      'static DEFINE_IDA(susfs_mnt_id_ida);\n'
-      'static DEFINE_IDA(susfs_mnt_group_ida);\n'
-      'static int susfs_mnt_id_start = DEFAULT_SUS_MNT_ID;\n'
-      'static int susfs_mnt_group_start = DEFAULT_SUS_MNT_GROUP_ID;\n'
-      '\n'
-      '#define CL_ZYGOTE_COPY_MNT_NS BIT(24) /* used by copy_mnt_ns() */\n'
-      '#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n'
-      '#endif\n'
-      '\n'
-      '#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT\n'
-      'extern void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);\n'
-      'bool susfs_is_auto_add_sus_ksu_default_mount_enabled = true;\n'
-      '#endif\n'
-      '#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT\n'
-      'extern int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);\n'
-      'bool susfs_is_auto_add_sus_bind_mount_enabled = true;\n'
-      '#endif\n'
-      '#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT\n'
-      'extern void susfs_auto_add_try_umount_for_bind_mount(struct path *path);\n'
-      'bool susfs_is_auto_add_try_umount_for_bind_mount_enabled = true;\n'
-      '#endif\n'
-      '\n'
-      '/* Maximum number of mounts in a mount namespace */\n',
-      'deklarasi susfs di namespace.c')
-
-# --- 4. fs/namespace.c hunk #16: fungsi di akhir file ---
-# AOSP: mntns_operations adalah akhir file. Samsung: ada path_umount
-# (backport tree ini) + EXPORT_SYMBOL setelahnya. Tempel di akhir file.
-p = Path('fs/namespace.c')
-text = p.read_text()
-tail_block = '''
-#ifdef CONFIG_KSU_SUSFS_TRY_UMOUNT
-extern void susfs_try_umount_all(uid_t uid);
-void susfs_run_try_umount_for_current_mnt_ns(void) {
-\tstruct mount *mnt;
-\tstruct mnt_namespace *mnt_ns;
-
-\tmnt_ns = current->nsproxy->mnt_ns;
-\t// Lock the namespace
-\tnamespace_lock();
-\tlist_for_each_entry(mnt, &mnt_ns->list, mnt_list) {
-\t\t// Change the sus mount to be private
-\t\tif (mnt->mnt_id >= DEFAULT_SUS_MNT_ID) {
-\t\t\tchange_mnt_propagation(mnt, MS_PRIVATE);
-\t\t}
-\t}
-\t// Unlock the namespace
-\tnamespace_unlock();
-\tsusfs_try_umount_all(current_uid().val);
-}
-#endif
-#ifdef CONFIG_KSU_SUSFS
-bool susfs_is_mnt_devname_ksu(struct path *path) {
-\tstruct mount *mnt;
-
-\tif (path && path->mnt) {
-\t\tmnt = real_mount(path->mnt);
-\t\tif (mnt && mnt->mnt_devname && !strcmp(mnt->mnt_devname, "KSU")) {
-\t\t\treturn true;
-\t\t}
-\t}
-\treturn false;
-}
-#endif
-'''
-if 'susfs_is_mnt_devname_ksu' in text:
-    print('fs/namespace.c: fungsi akhir sudah ada, skip')
-else:
-    if not text.endswith('EXPORT_SYMBOL(path_umount);\n'):
-        raise SystemExit('fs/namespace.c: akhir file bukan EXPORT_SYMBOL(path_umount) — cek layout tree')
-    p.write_text(text + tail_block)
-    print('fs/namespace.c: fungsi akhir susfs dipasang')
-
-# --- 5. fs/notify/fdinfo.c hunk #4: spoof inotify fdinfo ---
-# Body Samsung beda dari AOSP (mask dihitung dulu, ignored_mask dari
-# mark). Sisipkan blok spoof setelah `u32 mask = ...`, pakai format
-# print Samsung (mask + mark->ignored_mask).
-patch('fs/notify/fdinfo.c',
-      '\t\tu32 mask = mark->mask & IN_ALL_EVENTS;\n'
-      '\t\tseq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:%x ",\n'
-      '\t\t\t   inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,\n'
-      '\t\t\t   mask, mark->ignored_mask);\n',
-      '\t\tu32 mask = mark->mask & IN_ALL_EVENTS;\n'
-      '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
-      '\t\tif (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) &&\n'
-      '\t\t\t\tunlikely(inode->i_state & INODE_STATE_SUS_KSTAT)) {\n'
-      '\t\t\tstruct path path;\n'
-      '\t\t\tchar *pathname = kmalloc(PAGE_SIZE, GFP_KERNEL);\n'
-      '\t\t\tchar *dpath;\n'
-      '\t\t\tif (!pathname) {\n'
-      '\t\t\t\tgoto out_seq_printf;\n'
-      '\t\t\t}\n'
-      '\t\t\tdpath = d_path(&file->f_path, pathname, PAGE_SIZE);\n'
-      '\t\t\tif (!dpath) {\n'
-      '\t\t\t\tgoto out_free_pathname;\n'
-      '\t\t\t}\n'
-      '\t\t\tif (kern_path(dpath, 0, &path)) {\n'
-      '\t\t\t\tgoto out_free_pathname;\n'
-      '\t\t\t}\n'
-      '\t\t\tseq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:%x ",\n'
-      '\t\t\t   inode_mark->wd, path.dentry->d_inode->i_ino, path.dentry->d_inode->i_sb->s_dev,\n'
-      '\t\t\t   mask, mark->ignored_mask);\n'
-      '\t\t\tshow_mark_fhandle(m, path.dentry->d_inode);\n'
-      '\t\t\tseq_putc(m, \'\\n\');\n'
-      '\t\t\tiput(inode);\n'
-      '\t\t\tpath_put(&path);\n'
-      '\t\t\tkfree(pathname);\n'
-      '\t\t\treturn;\n'
-      'out_free_pathname:\n'
-      '\t\t\tkfree(pathname);\n'
-      '\t\t}\n'
-      'out_seq_printf:\n'
-      '#endif\n'
-      '\t\tseq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:%x ",\n'
-      '\t\t\t   inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,\n'
-      '\t\t\t   mask, mark->ignored_mask);\n',
-      'spoof inotify fdinfo')
-
-# --- 5b. fs/notify/fdinfo.c: fanotify_fdinfo 3-arg (bug patch upstream) ---
-# Patch SUSFS mengubah show_fdinfo jadi callback 3-arg (m, mark, file)
-# kalau SUS_MOUNT nyala, dan inotify_fdinfo diubah jadi 3-arg — tapi
-# fanotify_fdinfo TIDAK disentuh sama sekali oleh patch (tidak ada
-# satupun kemunculan "fanotify_fdinfo" di 50_add_susfs...patch).
-# Akibatnya build run #34 gagal: show_fdinfo(m, f, fanotify_fdinfo)
-# mengoper fungsi 2-arg ke parameter 3-arg (-Werror). Perbaiki di sini,
-# mirror gaya patch untuk inotify_fdinfo.
-patch('fs/notify/fdinfo.c',
-      'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n'
-      '{\n'
-      '\tunsigned int mflags = 0;\n'
-      '\tstruct inode *inode;\n',
-      '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
-      'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark, struct file *file)\n'
-      '#else\n'
-      'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n'
-      '#endif\n'
-      '{\n'
-      '\tunsigned int mflags = 0;\n'
-      '\tstruct inode *inode;\n'
-      '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
-      '\t(void)file;\n'
-      '#endif\n',
-      'fanotify_fdinfo 3-arg (fix bug patch SUSFS)')
-
-# Verifikasi: fanotify_fdinfo harus 3-arg setelah fix di atas.
-if 'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark, struct file *file)' not in Path('fs/notify/fdinfo.c').read_text():
-    raise SystemExit('fs/notify/fdinfo.c: fanotify_fdinfo 3-arg tidak terpasang')
-
-# --- 6. fs/proc/cmdline.c hunk #1: spoof /proc/cmdline ---
-# Samsung pakai seq_puts/seq_putc, bukan seq_printf("%s\\n").
-patch('fs/proc/cmdline.c',
-      'static int cmdline_proc_show(struct seq_file *m, void *v)\n'
-      '{\n'
-      '\tseq_puts(m, saved_command_line);\n',
-      '#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n'
-      'extern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n'
-      '#endif\n'
-      '\n'
-      'static int cmdline_proc_show(struct seq_file *m, void *v)\n'
-      '{\n'
-      '#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n'
-      '\tif (!susfs_spoof_cmdline_or_bootconfig(m)) {\n'
-      '\t\tseq_putc(m, \'\\n\');\n'
-      '\t\treturn 0;\n'
-      '\t}\n'
-      '#endif\n'
-      '\tseq_puts(m, saved_command_line);\n',
-      'spoof cmdline')
-
-# --- 7. fs/proc/task_mmu.c hunk #1: include susfs_def.h ---
-# Samsung: mm_inline.h dobel + freezer.h/ctype.h tambahan, jadi
-# context patch gagal. Sisipkan setelah ctype.h (include linux
-# terakhir sebelum asm).
-patch('fs/proc/task_mmu.c',
-      '#include <linux/ctype.h>\n\n#include <asm/elf.h>\n',
-      '#include <linux/ctype.h>\n'
-      '#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n'
-      '#include <linux/susfs_def.h>\n'
-      '#endif\n'
-      '\n'
-      '#include <asm/elf.h>\n',
-      'include susfs_def.h di task_mmu.c')
-
-# --- 8. fs/readdir.c hunk #4: sus_path di compat_fillonedir ---
-# compat_fillonedir Samsung beda total dari AOSP (tidak ada
-# verify_dirent_name), tapi anchor `if (buf->result) return -EINVAL;`
-# di awal fungsi sama. Sisipkan cek sus di sana.
-p = Path('fs/readdir.c')
-text = p.read_text()
-fn = 'static int compat_fillonedir(struct dir_context *ctx, const char *name,'
-idx = text.find(fn)
-if idx < 0:
-    raise SystemExit('fs/readdir.c: compat_fillonedir tidak ditemukan')
-needle = '\tif (buf->result)\n\t\treturn -EINVAL;\n'
-j = text.find(needle, idx)
-if j < 0:
-    raise SystemExit('fs/readdir.c: anchor buf->result tidak ditemukan di compat_fillonedir')
-insert_at = j + len(needle)
-block = ('#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n'
-         '\tif (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) && susfs_sus_ino_for_filldir64(ino)) {\n'
-         '\t\treturn 0;\n'
-         '\t}\n'
-         '#endif\n')
-if 'susfs_sus_ino_for_filldir64(ino))' in text[idx:insert_at + 600]:
-    print('fs/readdir.c: cek sus di compat_fillonedir sudah ada, skip')
-else:
-    text = text[:insert_at] + block + text[insert_at:]
-    p.write_text(text)
-    print('fs/readdir.c: cek sus di compat_fillonedir dipasang')
-
-print('Semua fix reject selesai.')
-PY
-# `patch` meninggalkan file .rej untuk hunk yang gagal — harus tepat 6
-# file (namei, namespace, fdinfo, cmdline, task_mmu, readdir); kalau
-# jumlahnya beda, ada hunk gagal baru yang belum ada fix-nya.
-REJ_COUNT=$(find . -name '*.rej' | wc -l)
-if [ "$REJ_COUNT" != 6 ]; then
-  echo "ERROR: jumlah .rej dari patch SUSFS = $REJ_COUNT (mau 6)" >&2
-  find . -name '*.rej' >&2
-  exit 1
-fi
-# Isi .rej sudah diperbaiki manual oleh python di atas — hapus file-nya.
-# (Kalau ada fix yang gagal, python di atas sudah exit non-zero duluan.)
-find . -name '*.rej' -delete
-# Verifikasi marker patch harus ada.
-grep -q '#include <linux/susfs_def.h>' fs/namei.c || { echo "ERROR: include susfs di namei.c hilang" >&2; exit 1; }
-grep -q 'susfs_mnt_id_ida' fs/namespace.c || { echo "ERROR: deklarasi susfs di namespace.c hilang" >&2; exit 1; }
-grep -q 'susfs_spoof_cmdline_or_bootconfig' fs/proc/cmdline.c || { echo "ERROR: spoof cmdline hilang" >&2; exit 1; }
-[ "$(grep -c 'susfs_sus_ino_for_filldir64(ino)' fs/readdir.c)" = 4 ] || { echo "ERROR: cek sus di readdir.c tidak lengkap (mau 4)" >&2; exit 1; }
-grep -q 'susfs_task_state' include/linux/sched.h || { echo "ERROR: susfs_task_state tidak ada di sched.h" >&2; exit 1; }
-grep -q 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' fs/Makefile || { echo "ERROR: susfs.o tidak ada di fs/Makefile" >&2; exit 1; }
-grep -q 'static void fanotify_fdinfo(struct seq_file \*m, struct fsnotify_mark \*mark, struct file \*file)' fs/notify/fdinfo.c || { echo "ERROR: fanotify_fdinfo 3-arg tidak terpasang" >&2; exit 1; }
-echo "[+] Patch SUSFS 1.5.5 OK (termasuk 7 hunk yang diperbaiki manual + fix fanotify_fdinfo 3-arg)."
-
-# --- Perbaiki kode Nova untuk SUSFS 1.5.5 (stub + panggilan API) ---
-cd "$KERNEL_ROOT/KernelSU"
-python3 - <<'PY'
-"""Nova-side SUSFS 1.5.5 compat fixes (test copy).
-Applied by b.sh TAHAP 1a after cloning SukiSU Nova builtin.
-Run from the KernelSU repo root (dir containing kernel/).
-Fails loudly if an anchor is missing.
-"""
-from pathlib import Path
-
-
-def patch(path, old, new, what, count=1):
-    p = Path(path)
-    text = p.read_text()
-    if new.strip() in text:
-        print(f'{path}: {what} sudah ada, skip')
-        return
-    if old not in text:
-        raise SystemExit(f'{path}: anchor untuk {what} tidak ditemukan')
-    p.write_text(text.replace(old, new, count) if count > 0
-                 else text.replace(old, new))
-    print(f'{path}: {what} dipasang')
-
-
-# ============ 1. dispatch.c: stub block di awal file ============
-# dispatch.c tidak punya #include sendiri (unity build via ksu_main.c,
-# kernel_includes.h sudah ter-include duluan) — stub ini mengandalkan
-# __user (compiler.h/uaccess.h), task_lock (sched.h), strlen/strcmp
-# (string.h), TASK_STRUCT_NON_ROOT_USER_APP_PROC (susfs_def.h).
-stub = '''#ifdef CONFIG_KSU_SUSFS
-/* SUSFS 1.5.5 compat (2026-11-30): konstanta SUSFS 2.x yang tidak ada
- * di susfs_def.h v1.5.5 tapi dipakai dispatch.c Nova. Nilai disalin
- * dari susfs_def.h SUSFS 2.4.0 (skema penomoran sama dengan v1.5.5).
- * Tanpa ini build gagal: 'use of undeclared identifier' (run #35). */
-#ifndef SUSFS_MAGIC
-#define SUSFS_MAGIC 0xFAFAFAFA
-#endif
-#ifndef CMD_SUSFS_ADD_SUS_PATH_LOOP
-#define CMD_SUSFS_ADD_SUS_PATH_LOOP 0x55553
-#endif
-#ifndef CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS
-#define CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS 0x55561
-#endif
-#ifndef CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING
-#define CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING 0x60010
-#endif
-/* SUSFS 1.5.5 compat (2026-11-30): Nova v3.0.0 memanggil fungsi SUSFS
- * yang baru ada di SUSFS > v1.5.5, sedangkan kernel 4.14 cuma ada
- * v1.5.5. Fungsi-fungsi di bawah ini tidak ada di v1.5.5:
- *  - susfs_add_sus_path_loop, susfs_set_avc_log_spoofing,
- *    susfs_get_enabled_features, susfs_show_variant,
- *    susfs_show_version, susfs_set_hide_sus_mnts_for_non_su_procs,
- *    susfs_start_sdcard_monitor_fn: stub no-op supaya link berhasil.
- *    Konsekuensi: AVC log spoofing, laporan fitur/versi/varian di
- *    manager, sus_path_loop, dan toggle hide-sus-mnts tidak jalan.
- *    (Hide sus-mount sendiri tetap jalan: di 1.5.5 penyembunyian
- *    mount dari /proc tidak pakai toggle, melainkan langsung dari
- *    mnt_id >= DEFAULT_SUS_MNT_ID.)
- *  - susfs_set_current_proc_no_su / _umounted /
- *    _umounted_for_zygote_next: di SUSFS 2.x ini static inline di
- *    susfs_def.h yang menandai TIF flag; di 1.5.5 kode fs mengecek
- *    current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC,
- *    jadi setter ini menandai flag itu — tanpa ini hiding tidak
- *    pernah aktif.
- *  - susfs_starts_with / susfs_ends_with: helper string dari
- *    susfs_def.h SUSFS 2.x, disalin ke sini.
- *  - susfs_extra_works: workqueue SUSFS 2.x; di 1.5.5 isinya cuma
- *    sus_path_loop (tidak ada), jadi work function-nya kosong.
- */
-#include <linux/workqueue.h>
-
-void susfs_add_sus_path_loop(void __user **user_info)
-{
-\t(void)user_info;
-}
-
-void susfs_set_avc_log_spoofing(void __user **user_info)
-{
-\t(void)user_info;
-}
-
-void susfs_get_enabled_features(void __user **user_info)
-{
-\t(void)user_info;
-}
-
-void susfs_show_variant(void __user **user_info)
-{
-\t(void)user_info;
-}
-
-void susfs_show_version(void __user **user_info)
-{
-\t(void)user_info;
-}
-
-void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info)
-{
-\t(void)user_info;
-}
-
-void susfs_start_sdcard_monitor_fn(void)
-{
-}
-
-void susfs_set_current_proc_no_su(void)
-{
-\ttask_lock(current);
-\tcurrent->susfs_task_state |= TASK_STRUCT_NON_ROOT_USER_APP_PROC;
-\ttask_unlock(current);
-}
-
-void susfs_set_current_proc_umounted(void)
-{
-\ttask_lock(current);
-\tcurrent->susfs_task_state |= TASK_STRUCT_NON_ROOT_USER_APP_PROC;
-\ttask_unlock(current);
-}
-
-void susfs_set_current_proc_umounted_for_zygote_next(void)
-{
-\ttask_lock(current);
-\tcurrent->susfs_task_state |= TASK_STRUCT_NON_ROOT_USER_APP_PROC;
-\ttask_unlock(current);
-}
-
-static inline bool susfs_starts_with(const char *str, const char *prefix)
-{
-\twhile (*prefix) {
-\t\tif (*str++ != *prefix++)
-\t\t\treturn false;
-\t}
-\treturn true;
-}
-
-static inline bool susfs_ends_with(const char *str, const char *suffix)
-{
-\tsize_t str_len, suffix_len;
-
-\tif (!str || !suffix)
-\t\treturn false;
-
-\tstr_len = strlen(str);
-\tsuffix_len = strlen(suffix);
-
-\tif (suffix_len > str_len)
-\t\treturn false;
-
-\treturn !strcmp(str + str_len - suffix_len, suffix);
-}
-
-static void susfs_run_extra_works(struct work_struct *work)
-{
-\t(void)work;
-}
-
-DECLARE_WORK(susfs_extra_works, susfs_run_extra_works);
-#endif /* CONFIG_KSU_SUSFS */
-
-'''
-p = Path('kernel/supercall/dispatch.c')
-text = p.read_text()
-if 'susfs_add_sus_path_loop(void __user **user_info)' in text:
-    print('kernel/supercall/dispatch.c: stub block sudah ada, skip')
-else:
-    anchor = 'static int do_grant_root(void __user *arg)\n'
-    if anchor not in text:
-        raise SystemExit('dispatch.c: anchor do_grant_root tidak ditemukan')
-    p.write_text(text.replace(anchor, stub + anchor, 1))
-    print('kernel/supercall/dispatch.c: stub block dipasang')
-
-# ============ 2. dispatch.c: perbaiki panggilan API v1.x ============
-# Nova (API SUSFS 2.x) mengoper `arg` (void __user ** = alamat slot
-# arg syscall reboot). Fungsi v1.5.5 menerima pointer user langsung
-# dan copy_from_user dari pointer itu — kalau dioper `arg`, fungsi
-# membaca dari alamat kernel, gagal diam-diam (dispatch mengabaikan
-# return value). Dereference sekali: *arg = pointer user.
-patch('kernel/supercall/dispatch.c',
-      'susfs_add_sus_path(arg);',
-      'susfs_add_sus_path((struct st_susfs_sus_path __user *)*arg);',
-      'fix susfs_add_sus_path call')
-patch('kernel/supercall/dispatch.c',
-      'susfs_add_sus_kstat(arg);',
-      'susfs_add_sus_kstat((struct st_susfs_sus_kstat __user *)*arg);',
-      'fix susfs_add_sus_kstat calls (2 sites)',
-      count=0)
-patch('kernel/supercall/dispatch.c',
-      'susfs_update_sus_kstat(arg);',
-      'susfs_update_sus_kstat((struct st_susfs_sus_kstat __user *)*arg);',
-      'fix susfs_update_sus_kstat call')
-patch('kernel/supercall/dispatch.c',
-      'susfs_set_uname(arg);',
-      'susfs_set_uname((struct st_susfs_uname __user *)*arg);',
-      'fix susfs_set_uname call')
-patch('kernel/supercall/dispatch.c',
-      'susfs_set_cmdline_or_bootconfig(arg);',
-      'susfs_set_cmdline_or_bootconfig((char __user *)*arg);',
-      'fix susfs_set_cmdline_or_bootconfig call')
-patch('kernel/supercall/dispatch.c',
-      'susfs_add_open_redirect(arg);',
-      'susfs_add_open_redirect((struct st_susfs_open_redirect __user *)*arg);',
-      'fix susfs_add_open_redirect call')
-
-# ============ 3. sepolicy.c: stub 2 fungsi ============
-patch('kernel/selinux/sepolicy.c',
-      '#ifdef CONFIG_KSU_SUSFS\n'
-      'extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u16 type, u32 orig_avd_allowed);\n'
-      'extern int susfs_add_sus_type(const char *secctx, u32 type_value);\n'
-      '#endif // #ifdef CONFIG_KSU_SUSFS\n',
-      '#ifdef CONFIG_KSU_SUSFS\n'
-      'extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u16 type, u32 orig_avd_allowed);\n'
-      'extern int susfs_add_sus_type(const char *secctx, u32 type_value);\n'
-      '\n'
-      '/* SUSFS 1.5.5 compat (2026-11-30): kedua fungsi ini tidak ada di\n'
-      ' * v1.5.5 (baru ada di SUSFS 2.x). Stub no-op supaya link berhasil;\n'
-      ' * konsekuensi: sus type / avd tracking untuk SUSFS tidak jalan. */\n'
-      'int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u16 type, u32 orig_avd_allowed)\n'
-      '{\n'
-      '\t(void)s_type;\n'
-      '\t(void)t_type;\n'
-      '\t(void)type;\n'
-      '\t(void)orig_avd_allowed;\n'
-      '\treturn 0;\n'
-      '}\n'
-      '\n'
-      'int susfs_add_sus_type(const char *secctx, u32 type_value)\n'
-      '{\n'
-      '\t(void)secctx;\n'
-      '\t(void)type_value;\n'
-      '\treturn 0;\n'
-      '}\n'
-      '#endif // #ifdef CONFIG_KSU_SUSFS\n',
-      'stub susfs di sepolicy.c')
-
-# ============ 4. Kconfig: tambah opsi SUS_OVERLAYFS ============
-# Opsi ini tidak ada di Kconfig stock Nova, tapi dipakai patch 1.5.5
-# (hunk overlayfs). Tanpa opsi ini hunk overlayfs mati.
-patch('kernel/Kconfig',
-      'config KSU_SUSFS_SUS_KSTAT\n',
-      'config KSU_SUSFS_SUS_OVERLAYFS\n'
-      '\tbool "Enable to hide suspicious path in overlayfs"\n'
-      '\tdepends on KSU_SUSFS\n'
-      '\tdefault y\n'
-      '\thelp\n'
-      '\t  - Allow hiding the user-defined path in overlayfs.\n'
-      '\t  - This option does not exist in SukiSU Nova stock Kconfig;\n'
-      '\t    added for SUSFS 1.5.5 (susfs4ksu kernel-4.14).\n'
-      '\n'
-      'config KSU_SUSFS_SUS_KSTAT\n',
-      'tambah opsi KSU_SUSFS_SUS_OVERLAYFS di Kconfig')
-
-# ============ 5. sulog/event.c: strncpy_from_user_nofault tidak ada di 4.14 ============
-# Fungsi ini baru ada di kernel 5.8+. Nova sudah punya wrapper compat
-# ksu_strncpy_from_user_nofault (kernel_compat.h, dipakai event.c:81),
-# tapi ksu_sulog_flatten_argv (di dalam #ifdef CONFIG_KSU_SUSFS, jadi
-# baru ke-compile sekarang SUSFS nyala) memanggil fungsi aslinya —
-# build run #35 gagal: implicit declaration. Pakai wrapper-nya.
-patch('kernel/sulog/event.c',
-      'strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));',
-      'ksu_strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));',
-      'fix strncpy_from_user_nofault di sulog/event.c')
-
-# ============ 6. sucompat.c/h: ganti ksu_handle_stat/faccessat versi SUSFS ============
-# REVISI 2026-11-30 13:20 — percobaan pertama (section 6 lama: matikan
-# seluruh blok SUSFS di sucompat.c/h supaya blok #else yang ke-compile)
-# GAGAL di run #37 dengan 3 error compile di sucompat.c:
-#  1-2. ksu_sulog_capture_sucompat dipanggil dengan struct user_arg_ptr
-#     (by value) di blok #else, tapi deklarasinya di event.h berubah
-#     saat SUSFS=y jadi (const char *, struct user_arg_ptr *) [pointer].
-#  3. ksu_adb_root_handle_execve_manual tidak ada saat SUSFS=y —
-#     di adb_root.c fungsinya hanya ada di blok #else; blok SUSFS
-#     memakai ksu_adb_root_handle_execveat.
-# Pelajarannya: Nova punya DUA dunia API yang beralih bersama
-# CONFIG_KSU_SUSFS (sulog, adb_root, sucompat). Blok #else ditulis
-# untuk dunia SUSFS=n, jadi tidak bisa dipaksa compile di bawah SUSFS=y.
-# Perbaikan yang benar (bedah): blok SUSFS TETAP dipakai, tapi HANYA
-# dua fungsi ksu_handle_stat/faccessat di dalamnya diganti dengan versi
-# user-pointer (disalin dari blok #else, beserta helper-nya), karena
-# tree kernel_workspace memanggil keduanya dengan user-pointer
-# (fs/stat.c:179, fs/open.c:384). Versi struct-filename-nya yang bikin
-# panic run #36 (stat pertama saat unpack initramfs membaca string
-# filename sebagai struct filename * -> pointer sampah 0x30000000766564).
-# Yang lain tetap versi SUSFS: execveat (struct filename **, tree
-# memanggilnya begitu), sulog + adb_root (versi SUSFS=y).
-# Header sucompat.h juga diperbaiki: deklarasi stat/faccessat di blok
-# SUSFS diganti ke user-pointer supaya cocok dengan definisinya
-# (kalau tidak, ksu_main.c yang meng-include header + .c-nya akan
-# error conflicting types).
-import re
-_sucompat = Path('kernel/feature/sucompat.c').read_text()
-_susfs_stat_pat = re.compile(
-    r'int ksu_handle_faccessat\(int \*dfd, struct filename \*\*filename, int \*mode,\s+int \*__unused_flags\)\s*\{.*?int ksu_handle_stat\(int \*dfd, struct filename \*\*filename, int \*flags\) \{.*?    return 0;\n\}',
-    re.DOTALL)
-_susfs_stat_new = (
-    '/* 2026-11-30: versi user-pointer (disalin dari blok #else) — tree ini\n'
-    ' * memanggil ksu_handle_stat/faccessat dengan user-pointer; versi\n'
-    ' * struct filename ** di atas bikin panic saat unpack initramfs.\n'
-    ' * Helper ikut disalin dari blok #else. */\n'
-    '__attribute__((hot)) static __always_inline bool __is_su_allowed(const void **ptr_to_check)\n'
-    '{\n'
-    '    if (!ksu_su_compat_enabled)\n'
-    '        return false;\n'
-    '\n'
-    '    if (likely(test_thread_flag(TIF_SECCOMP)))\n'
-    '        return false;\n'
-    '\n'
-    '    if (!ksu_is_allow_uid_for_current(current_uid().val))\n'
-    '        return false;\n'
-    '\n'
-    '    if (unlikely(!ptr_to_check))\n'
-    '        return false;\n'
-    '\n'
-    '    if (unlikely(!*ptr_to_check))\n'
-    '        return false;\n'
-    '\n'
-    '    return true;\n'
-    '}\n'
-    '#define is_su_allowed(ptr) (__is_su_allowed((const void **)ptr))\n'
-    '\n'
-    'static noinline int ksu_sucompat_user_common(const char __user **filename_user, const char *syscall_name,\n'
-    '                                             const bool escalate)\n'
-    '{\n'
-    '    char path[sizeof(su_path)] = { 0 }; // sizeof includes nullterm already!\n'
-    '    long len = ksu_strncpy_from_user_nofault(path, *filename_user, sizeof(path));\n'
-    '    int ret = 0;\n'
-    '\n'
-    '    if (unlikely(len <= 0))\n'
-    '        return -EFAULT;\n'
-    '\n'
-    '    if (likely(memcmp(path, su_path, sizeof(su_path))))\n'
-    '        return 0;\n'
-    '\n'
-    '    if (!escalate)\n'
-    '        goto no_escalate;\n'
-    '\n'
-    '    ret = escape_with_root_profile();\n'
-    '    if (!!ret)\n'
-    '        return ret;\n'
-    '\n'
-    '    // NOTE: we only check file existence, not exec success!\n'
-    '    struct path kpath;\n'
-    '    if (!!kern_path(ksud_path, 0, &kpath))\n'
-    '        goto no_ksud;\n'
-    '\n'
-    '    path_put(&kpath);\n'
-    '    pr_info("%s su->ksud!", syscall_name);\n'
-    '    *filename_user = ksud_user_path();\n'
-    '    return 0;\n'
-    '\n'
-    'no_ksud:\n'
-    'no_escalate:\n'
-    '    pr_info("%s su->sh!", syscall_name);\n'
-    '    *filename_user = sh_user_path();\n'
-    '    return 0;\n'
-    '}\n'
-    '\n'
-    'int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags)\n'
-    '{\n'
-    '    if (!is_su_allowed(filename_user))\n'
-    '        return 0;\n'
-    '\n'
-    '    ksu_sucompat_user_common(filename_user, "faccessat", false);\n'
-    '    return 0;\n'
-    '}\n'
-    '\n'
-    'int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)\n'
-    '{\n'
-    '    if (!is_su_allowed(filename_user))\n'
-    '        return 0;\n'
-    '\n'
-    '    ksu_sucompat_user_common(filename_user, "newfstatat", false);\n'
-    '    return 0;\n'
-    '}')
-if _susfs_stat_pat.search(_sucompat):
-    _sucompat = _susfs_stat_pat.sub(lambda m: _susfs_stat_new, _sucompat, count=1)
-    Path('kernel/feature/sucompat.c').write_text(_sucompat)
-    print('kernel/feature/sucompat.c: ganti ksu_handle_stat/faccessat versi SUSFS ke user-pointer dipasang')
-else:
-    raise SystemExit('ERROR: pola ksu_handle_stat/faccessat versi SUSFS tidak ditemukan di sucompat.c')
-# Header: deklarasi stat/faccessat di blok SUSFS -> user-pointer
-patch('kernel/feature/sucompat.h',
-      '#ifdef CONFIG_KSU_SUSFS\n'
-      'int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);\n'
-      'int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);\n',
-      '#ifdef CONFIG_KSU_SUSFS\n'
-      '/* 2026-11-30: deklarasi disamakan dengan definisi user-pointer\n'
-      ' * di sucompat.c (lihat fix-nova.py section 6). */\n'
-      'int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags);\n'
-      'int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n',
-      'samakan deklarasi stat/faccessat di sucompat.h ke user-pointer')
-
-print('Semua fix Nova selesai.')
-PY
-# Verifikasi stub + perbaikan panggilan + opsi Kconfig baru.
-grep -q 'susfs_add_sus_path_loop(void __user \*\*user_info)' kernel/supercall/dispatch.c || { echo "ERROR: stub SUSFS tidak terpasang di dispatch.c" >&2; exit 1; }
-grep -Fq 'susfs_add_sus_path((struct st_susfs_sus_path __user *)*arg);' kernel/supercall/dispatch.c || { echo "ERROR: fix panggilan susfs_add_sus_path tidak terpasang" >&2; exit 1; }
-grep -q 'int susfs_add_sus_avd_allowed_by_type(u32 s_type' kernel/selinux/sepolicy.c || { echo "ERROR: stub susfs di sepolicy.c tidak terpasang" >&2; exit 1; }
-grep -q 'config KSU_SUSFS_SUS_OVERLAYFS' kernel/Kconfig || { echo "ERROR: opsi SUS_OVERLAYFS tidak ada di Kconfig" >&2; exit 1; }
-grep -q 'define SUSFS_MAGIC 0xFAFAFAFA' kernel/supercall/dispatch.c || { echo "ERROR: define SUSFS_MAGIC tidak ada di dispatch.c" >&2; exit 1; }
-grep -Fq 'ksu_strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));' kernel/sulog/event.c || { echo "ERROR: fix strncpy di sulog/event.c tidak terpasang" >&2; exit 1; }
-[ "$(grep -Fc 'int ksu_handle_stat(int *dfd, const char __user' kernel/feature/sucompat.c)" = "2" ] || { echo "ERROR: ksu_handle_stat user-pointer harus ada 2x (blok SUSFS + blok #else)" >&2; exit 1; }
-[ "$(grep -Fc 'int ksu_handle_stat(int *dfd, struct filename' kernel/feature/sucompat.c)" = "0" ] || { echo "ERROR: ksu_handle_stat struct-filename masih ada" >&2; exit 1; }
-[ "$(grep -Fc 'int ksu_handle_faccessat(int *dfd, const char __user' kernel/feature/sucompat.c)" = "2" ] || { echo "ERROR: ksu_handle_faccessat user-pointer harus ada 2x" >&2; exit 1; }
-[ "$(grep -Fc 'int ksu_handle_faccessat(int *dfd, struct filename' kernel/feature/sucompat.c)" = "0" ] || { echo "ERROR: ksu_handle_faccessat struct-filename masih ada" >&2; exit 1; }
-grep -Fq '#ifdef CONFIG_KSU_SUSFS' kernel/feature/sucompat.c || { echo "ERROR: guard SUSFS sucompat.c hilang" >&2; exit 1; }
-grep -Fq '#ifdef CONFIG_KSU_SUSFS' kernel/feature/sucompat.h || { echo "ERROR: guard SUSFS sucompat.h hilang" >&2; exit 1; }
-echo "[+] Compat Nova untuk SUSFS 1.5.5 OK"
-cd "$KERNEL_ROOT"
 
 # ==========================================
 # TAHAP 1b: Backport fixes Nova di kernel 4.14
@@ -1186,26 +439,50 @@ make -C $KERNEL_ROOT O=$KERNEL_ROOT/out ARCH=$ARCH CC=$CC LD=ld.lld $DEFCONFIG
 # JANGAN enable KSU_MANUAL_HOOK / KSU_TRACEPOINT_HOOK — sudah
 # tidak ada di SukiSU Nova. Hook-nya sudah nempel di tree (TAHAP 1c).
 # KPM dimatikan (butuh kernel 64-bit + KernelPatch, bukan target ini).
-# SUSFS 1.5.5 DINYALAKAN (TAHAP 1a): sub-fitur yang tidak ada di
-# v1.5.5 dimatikan (ENABLE_LOG, SUS_MAP, PRIORITY_UID_FILTER).
-echo "[+] Mengaktifkan SukiSU Nova + SUSFS 1.5.5..."
+# SUSFS DIMATIKAN: Nova v3.0.0 butuh fungsi SUSFS yang baru ada di
+# versi > v1.5.5, sedangkan 4.14 cuma ada v1.5.5.
+echo "[+] Mengaktifkan SukiSU Nova (SUSFS mati — Nova butuh SUSFS > v1.5.5)..."
 scripts/config --file "$CFG" \
     -e KSU \
     -e KALLSYMS \
     -e KALLSYMS_ALL \
     -d KPM \
-    -e KSU_SUSFS \
-    -e KSU_SUSFS_SUS_PATH \
-    -e KSU_SUSFS_SUS_MOUNT \
-    -e KSU_SUSFS_SUS_KSTAT \
-    -e KSU_SUSFS_SPOOF_UNAME \
-    -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
-    -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-    -e KSU_SUSFS_OPEN_REDIRECT \
-    -e KSU_SUSFS_SUS_OVERLAYFS \
-    -d KSU_SUSFS_ENABLE_LOG \
-    -d KSU_SUSFS_SUS_MAP \
-    -d KSU_SUSFS_PRIORITY_UID_FILTER
+    -d KSU_SUSFS
+
+# ---- Smooth pack (2026-11-30, base run #33 tanpa SUSFS) ----
+#   - BFQ (CONFIG_IOSCHED_BFQ=y): scheduler blk-mq — UI tetap mulus
+#     saat storage sibuk. JEBAKAN 4.14: choice DEFAULT_IOSCHED di
+#     block/Kconfig.iosched HANYA berisi deadline/cfq/noop, TIDAK
+#     ADA pilihan bfq. Jadi `scripts/config --set-str
+#     DEFAULT_IOSCHED "bfq"` TIDAK akan bertahan melewati
+#     olddefconfig (Kconfig menghitung ulang string dari choice).
+#     Yang dikerjakan di sini: enable BFQ supaya scheduler-nya
+#     tersedia di kernel. Default aktif-nya di-set saat runtime
+#     (userspace: tulis "bfq" ke /sys/block/*/queue/scheduler,
+#     mis. lewat service script KernelSU) — lihat sim-config.md.
+#   - CRYPTO_ZSTD=y: supaya zram bisa pakai kompresi zstd (lebih
+#     padat dari LZ4 di RAM 2 GB). JEBAKAN 4.14: tidak ada config
+#     ZRAM_DEF_COMP di drivers/block/zram/Kconfig 4.14 (dicek
+#     langsung di tree commit ini) — default comp zram (lzo) HANYA
+#     bisa diubah saat runtime via /sys/block/zram0/comp_algorithm
+#     (sebelum mkswap/swapon). Kernel di sini cuma menyediakan
+#     algoritmanya; userspace yang memilih zstd (lihat sim-config.md).
+#   - TCP_CONG_BBR + DEFAULT_BBR + NET_SCH_FQ: BBR sebagai default
+#     congestion control + FQ untuk pacing BBR. DEFAULT_BBR adalah
+#     choice yang benar — DEFAULT_TCP_CONG adalah string TURUNAN
+#     (default "bbr" if DEFAULT_BBR), jadi JANGAN di-set langsung
+#     dengan --set-str (olddefconfig akan menghitung ulang dari
+#     choice, dan nilainya sudah diverifikasi di bawah).
+#   - KSM=y: Kernel Samepage Merging, hemat RAM. Perlu diaktifkan
+#     juga saat runtime via /sys/kernel/mm/ksm/run (default mati).
+echo "[+] Mengaktifkan smooth pack (BFQ, zstd, BBR/FQ, KSM)..."
+scripts/config --file "$CFG" \
+    -e IOSCHED_BFQ \
+    -e CRYPTO_ZSTD \
+    -e TCP_CONG_BBR \
+    -e DEFAULT_BBR \
+    -e NET_SCH_FQ \
+    -e KSM
 
 # ---- Nama kernel ----
 scripts/config --file "$CFG" --set-str LOCALVERSION "-Nova-@masalek" -d LOCALVERSION_AUTO
@@ -1220,17 +497,29 @@ grep -i "CONFIG_KSU" "$CFG" || echo "[!] CONFIG_KSU tidak ada di .config"
 grep -qx 'CONFIG_KSU=y' "$CFG" || { echo 'CONFIG_KSU=y hilang setelah olddefconfig' >&2; exit 1; }
 grep -qx 'CONFIG_KALLSYMS=y' "$CFG" || { echo 'CONFIG_KALLSYMS=y hilang' >&2; exit 1; }
 grep -qx 'CONFIG_KALLSYMS_ALL=y' "$CFG" || { echo 'CONFIG_KALLSYMS_ALL=y hilang' >&2; exit 1; }
-# SUSFS 1.5.5 harus nyala; sub-fitur yang tidak ada di 1.5.5 harus mati.
-grep -qx 'CONFIG_KSU_SUSFS=y' "$CFG" || { echo 'CONFIG_KSU_SUSFS=y hilang setelah olddefconfig' >&2; exit 1; }
-for opt in SUS_PATH SUS_MOUNT SUS_KSTAT SPOOF_UNAME HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG OPEN_REDIRECT SUS_OVERLAYFS; do
-  grep -qx "CONFIG_KSU_SUSFS_${opt}=y" "$CFG" || { echo "CONFIG_KSU_SUSFS_${opt}=y hilang" >&2; exit 1; }
-done
-for opt in ENABLE_LOG SUS_MAP PRIORITY_UID_FILTER; do
-  if grep -qx "CONFIG_KSU_SUSFS_${opt}=y" "$CFG"; then
-    echo "CONFIG_KSU_SUSFS_${opt}=y aktif — fitur ini tidak ada di SUSFS 1.5.5" >&2
-    exit 1
-  fi
-done
+if grep -qx 'CONFIG_KSU_SUSFS=y' "$CFG"; then
+  echo 'CONFIG_KSU_SUSFS=y aktif — ini salah di build Nova ini, SUSFS harus mati' >&2
+  exit 1
+fi
+
+# Fail fast smooth pack (2026-11-30): semua symbol di bawah HARUS
+# jadi =y / ke-set setelah olddefconfig, kalau tidak build gagal
+# di sini (bukan diam-diam jadi kernel tanpa fitur).
+grep -qx 'CONFIG_IOSCHED_BFQ=y' "$CFG" || { echo 'CONFIG_IOSCHED_BFQ=y hilang' >&2; exit 1; }
+grep -qx 'CONFIG_CRYPTO_ZSTD=y' "$CFG" || { echo 'CONFIG_CRYPTO_ZSTD=y hilang' >&2; exit 1; }
+grep -qx 'CONFIG_TCP_CONG_BBR=y' "$CFG" || { echo 'CONFIG_TCP_CONG_BBR=y hilang' >&2; exit 1; }
+grep -qx 'CONFIG_DEFAULT_BBR=y' "$CFG" || { echo 'CONFIG_DEFAULT_BBR=y hilang' >&2; exit 1; }
+grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG" || { echo 'CONFIG_DEFAULT_TCP_CONG bukan "bbr"' >&2; exit 1; }
+grep -qx 'CONFIG_NET_SCH_FQ=y' "$CFG" || { echo 'CONFIG_NET_SCH_FQ=y hilang' >&2; exit 1; }
+grep -qx 'CONFIG_KSM=y' "$CFG" || { echo 'CONFIG_KSM=y hilang' >&2; exit 1; }
+# Guard jebakan 4.14: DEFAULT_IOSCHED TIDAK BOLEH "bfq" (choice
+# hanya deadline/cfq/noop) — kalau ada yang mengembalikannya,
+# gagal di sini supaya tidak diam-diam jadi noop lagi.
+if grep -qx 'CONFIG_DEFAULT_IOSCHED="bfq"' "$CFG"; then
+  echo 'CONFIG_DEFAULT_IOSCHED="bfq" tidak valid di 4.14 — choice hanya deadline/cfq/noop' >&2
+  exit 1
+fi
+echo "[+] Smooth pack config OK (BFQ, zstd, BBR, FQ, KSM)"
 
 echo "[+] Memulai kompilasi Kernel Image..."
 export KBUILD_BUILD_USER="masalek"
@@ -1277,6 +566,59 @@ make -C $KERNEL_ROOT O=$KERNEL_ROOT/out -j$(nproc) ARCH=$ARCH \
 
 echo "[+] Jumlah .ko yang dihasilkan:"
 find "$KERNEL_ROOT/out" -type f -name "*.ko" | wc -l
+
+# ==========================================
+# TAHAP 5: WireGuard (out-of-tree, wireguard-linux-compat)
+# ==========================================
+# WireGuard belum ada di kernel 4.14 (masuk mainline di 5.6).
+# Dipakai wireguard-linux-compat v1.0.20220627 (tag terakhir seri
+# 1.0.x; README: "WireGuard for Linux 3.10 - 5.5", out-of-tree
+# module). Dibangun sebagai module terhadap tree ini yang SUDAH
+# ter-build (butuh .config + Module.symvers hasil TAHAP 4).
+# Build-nya via kbuild external module (make -C <tree> O=<out>
+# M=<wg>/src modules) — src/Kbuild yang dipakai, dan karena
+# KBUILD_EXTMOD ter-set, obj-m aktif TANPA perlu CONFIG_WIREGUARD
+# di .config. Compat layer (src/compat/Kbuild.include) mendeteksi
+# fitur kernel dari header tree ini dan memakai shim yang kurang
+# di 4.14 (ptr_ring, simd, dll. — dicek di wireguard-notes.md).
+# Dependensi kernel dari src/Kconfig (NET, INET, NET_UDP_TUNNEL,
+# DST_CACHE, CRYPTO, KERNEL_MODE_NEON) semuanya sudah =y di
+# defconfig a3core — diverifikasi di bawah, gagal kalau ada yang
+# mati (supaya wireguard.ko tidak gagal link karena simbol hilang).
+# CATATAN: langkah ini meng-clone + meng-compile kode dari repo
+# wireguard-linux-compat di runner. Saat persiapan, repo itu hanya
+# dibaca (struktur src/, Kconfig, README terverifikasi cocok untuk
+# 4.14); GitHub run adalah compile test-nya.
+echo "[+] Build WireGuard (wireguard-linux-compat v1.0.20220627)..."
+grep -qx 'CONFIG_NET=y' "$CFG" || { echo 'CONFIG_NET=y hilang — WireGuard butuh NET' >&2; exit 1; }
+grep -qx 'CONFIG_INET=y' "$CFG" || { echo 'CONFIG_INET=y hilang — WireGuard butuh INET' >&2; exit 1; }
+grep -qx 'CONFIG_NET_UDP_TUNNEL=y' "$CFG" || { echo 'CONFIG_NET_UDP_TUNNEL=y hilang — WireGuard butuh NET_UDP_TUNNEL' >&2; exit 1; }
+grep -qx 'CONFIG_DST_CACHE=y' "$CFG" || { echo 'CONFIG_DST_CACHE=y hilang — WireGuard butuh DST_CACHE' >&2; exit 1; }
+
+WG_DIR="$KERNEL_ROOT/wireguard-linux-compat"
+git clone --depth=1 --branch v1.0.20220627 https://github.com/WireGuard/wireguard-linux-compat.git "$WG_DIR"
+echo "[+] wireguard-linux-compat commit: $(git -C "$WG_DIR" rev-parse HEAD)"
+
+make -C "$KERNEL_ROOT" O="$KERNEL_ROOT/out" -j$(nproc) ARCH=$ARCH \
+    CC=$CC \
+    CROSS_COMPILE=$CROSS_COMPILE \
+    CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
+    CLANG_TRIPLE=$CLANG_TRIPLE \
+    LD=ld.lld \
+    AR=llvm-ar \
+    NM=llvm-nm \
+    KCFLAGS="$KCFLAGS" \
+    KBUILD_LDFLAGS="$KBUILD_LDFLAGS" \
+    M="$WG_DIR/src" modules
+
+WG_KO="$WG_DIR/src/wireguard.ko"
+[ -f "$WG_KO" ] || { echo "ERROR: wireguard.ko tidak terbentuk di $WG_KO" >&2; exit 1; }
+echo "[+] wireguard.ko: $(du -h "$WG_KO" | cut -f1)"
+# Taruh di out/ supaya langkah ARTIFACTS di bawah ikut mengambilnya
+# (find $OUT -name '*.ko' -> $ART/modules/, path relatif dipertahankan,
+# jadi di artifact muncul sebagai modules/drivers/net/wireguard/wireguard.ko).
+mkdir -p "$KERNEL_ROOT/out/drivers/net/wireguard"
+cp "$WG_KO" "$KERNEL_ROOT/out/drivers/net/wireguard/wireguard.ko"
 
 # ==========================================
 # ARTIFACTS: Pengumpulan Hasil Jadi
