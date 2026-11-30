@@ -26,9 +26,11 @@ set -e
 #     ksu_handle_stat/faccessat jadi struct filename ** saat
 #     SUSFS=y, sedangkan tree ini memanggilnya dengan user-pointer
 #     -> panic 0.575s di unpack initramfs (ksu_handle_stat+0x20).
-#     fix-nova.py section 6 mematikan blok SUSFS di sucompat.c/h
-#     supaya API user-pointer (#else) yang ke-compile, sama seperti
-#     run #32/#33 yang boot normal.
+#     fix-nova.py section 6 mengganti DUA fungsi itu di blok SUSFS
+#     dengan versi user-pointer (disalin dari blok #else beserta
+#     helper-nya) + menyamakan deklarasi di sucompat.h. Blok SUSFS
+#     tetap dipakai (percobaan mematikan seluruh blok gagal di run
+#     #37: API sulog + adb_root juga beralih dengan SUSFS).
 #   - Backport fixes Nova di kernel 4.14 (TAHAP 1b, sudah
 #     terbukti di repo kernelworkspaces run #8 yang sukses):
 #     guard static_call.h, guard KSU_NO_PREINIT, access_ok 3-arg,
@@ -691,41 +693,134 @@ patch('kernel/sulog/event.c',
       'ksu_strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));',
       'fix strncpy_from_user_nofault di sulog/event.c')
 
-# ============ 6. sucompat.c/h: paksa API user-pointer (tree pakai hook gaya lama) ============
-# ROOT CAUSE panic run #36 (2026-11-30): Nova mengganti signature
-# ksu_handle_stat/faccessat tergantung CONFIG_KSU_SUSFS:
-#  - SUSFS=y  -> struct filename **   (blok #ifdef CONFIG_KSU_SUSFS)
-#  - SUSFS=n  -> const char __user ** (blok #else)
-# Tree kernel_workspace memanggil keduanya dengan user-pointer
-# (fs/stat.c:179, fs/open.c:384), jadi cocok HANYA dengan blok #else.
-# Di run #32/#33 (SUSFS off) blok #else yang ke-compile dan boot normal.
-# Di run #36 (SUSFS on) blok SUSFS yang ke-compile: stat pertama saat
-# unpack initramfs (vfs_statx <- do_name <- unpack_to_rootfs) membaca
-# string filename sebagai struct filename * -> pointer sampah
-# (alamat 0x30000000766564, isinya ASCII) -> panic 0.575s:
-# "Unable to handle kernel paging request", ksu_handle_stat+0x20.
-# Perbaikan: matikan blok SUSFS di sucompat.c DAN sucompat.h (keduanya
-# pakai guard yang sama), supaya blok #else yang ke-compile. Aman:
-#  - ksu_handle_execveat ada di kedua blok dengan signature yang sama
-#    (struct filename **), dan tree memanggilnya begitu.
-#  - ksu_handle_execveat_init / ksu_handle_post_execveat_sucompat
-#    (hanya ada di blok SUSFS) tidak dipanggil siapa pun di luar
-#    sucompat.c, dan tidak dipanggil tree.
-#  - Tidak ada pemanggil internal Nova untuk ksu_handle_stat/faccessat.
-patch('kernel/feature/sucompat.c',
-      '#ifdef CONFIG_KSU_SUSFS\n',
-      '/* 2026-11-30: blok SUSFS di bawah ini DIMATIKAN (lihat penjelasan\n'
-      ' * di fix-nova.py section 6). Tree ini memanggil ksu_handle_stat /\n'
-      ' * ksu_handle_faccessat dengan user-pointer; blok ini memakai\n'
-      ' * struct filename ** dan bikin panic saat unpack initramfs. */\n'
-      '#if 0 /* sucompat SUSFS block disabled, use #else user-pointer API */\n',
-      'matikan blok SUSFS di sucompat.c (paksa API user-pointer)')
+# ============ 6. sucompat.c/h: ganti ksu_handle_stat/faccessat versi SUSFS ============
+# REVISI 2026-11-30 13:20 — percobaan pertama (section 6 lama: matikan
+# seluruh blok SUSFS di sucompat.c/h supaya blok #else yang ke-compile)
+# GAGAL di run #37 dengan 3 error compile di sucompat.c:
+#  1-2. ksu_sulog_capture_sucompat dipanggil dengan struct user_arg_ptr
+#     (by value) di blok #else, tapi deklarasinya di event.h berubah
+#     saat SUSFS=y jadi (const char *, struct user_arg_ptr *) [pointer].
+#  3. ksu_adb_root_handle_execve_manual tidak ada saat SUSFS=y —
+#     di adb_root.c fungsinya hanya ada di blok #else; blok SUSFS
+#     memakai ksu_adb_root_handle_execveat.
+# Pelajarannya: Nova punya DUA dunia API yang beralih bersama
+# CONFIG_KSU_SUSFS (sulog, adb_root, sucompat). Blok #else ditulis
+# untuk dunia SUSFS=n, jadi tidak bisa dipaksa compile di bawah SUSFS=y.
+# Perbaikan yang benar (bedah): blok SUSFS TETAP dipakai, tapi HANYA
+# dua fungsi ksu_handle_stat/faccessat di dalamnya diganti dengan versi
+# user-pointer (disalin dari blok #else, beserta helper-nya), karena
+# tree kernel_workspace memanggil keduanya dengan user-pointer
+# (fs/stat.c:179, fs/open.c:384). Versi struct-filename-nya yang bikin
+# panic run #36 (stat pertama saat unpack initramfs membaca string
+# filename sebagai struct filename * -> pointer sampah 0x30000000766564).
+# Yang lain tetap versi SUSFS: execveat (struct filename **, tree
+# memanggilnya begitu), sulog + adb_root (versi SUSFS=y).
+# Header sucompat.h juga diperbaiki: deklarasi stat/faccessat di blok
+# SUSFS diganti ke user-pointer supaya cocok dengan definisinya
+# (kalau tidak, ksu_main.c yang meng-include header + .c-nya akan
+# error conflicting types).
+import re
+_sucompat = Path('kernel/feature/sucompat.c').read_text()
+_susfs_stat_pat = re.compile(
+    r'int ksu_handle_faccessat\(int \*dfd, struct filename \*\*filename, int \*mode,\s+int \*__unused_flags\)\s*\{.*?int ksu_handle_stat\(int \*dfd, struct filename \*\*filename, int \*flags\) \{.*?    return 0;\n\}',
+    re.DOTALL)
+_susfs_stat_new = (
+    '/* 2026-11-30: versi user-pointer (disalin dari blok #else) — tree ini\n'
+    ' * memanggil ksu_handle_stat/faccessat dengan user-pointer; versi\n'
+    ' * struct filename ** di atas bikin panic saat unpack initramfs.\n'
+    ' * Helper ikut disalin dari blok #else. */\n'
+    '__attribute__((hot)) static __always_inline bool __is_su_allowed(const void **ptr_to_check)\n'
+    '{\n'
+    '    if (!ksu_su_compat_enabled)\n'
+    '        return false;\n'
+    '\n'
+    '    if (likely(test_thread_flag(TIF_SECCOMP)))\n'
+    '        return false;\n'
+    '\n'
+    '    if (!ksu_is_allow_uid_for_current(current_uid().val))\n'
+    '        return false;\n'
+    '\n'
+    '    if (unlikely(!ptr_to_check))\n'
+    '        return false;\n'
+    '\n'
+    '    if (unlikely(!*ptr_to_check))\n'
+    '        return false;\n'
+    '\n'
+    '    return true;\n'
+    '}\n'
+    '#define is_su_allowed(ptr) (__is_su_allowed((const void **)ptr))\n'
+    '\n'
+    'static noinline int ksu_sucompat_user_common(const char __user **filename_user, const char *syscall_name,\n'
+    '                                             const bool escalate)\n'
+    '{\n'
+    '    char path[sizeof(su_path)] = { 0 }; // sizeof includes nullterm already!\n'
+    '    long len = ksu_strncpy_from_user_nofault(path, *filename_user, sizeof(path));\n'
+    '    int ret = 0;\n'
+    '\n'
+    '    if (unlikely(len <= 0))\n'
+    '        return -EFAULT;\n'
+    '\n'
+    '    if (likely(memcmp(path, su_path, sizeof(su_path))))\n'
+    '        return 0;\n'
+    '\n'
+    '    if (!escalate)\n'
+    '        goto no_escalate;\n'
+    '\n'
+    '    ret = escape_with_root_profile();\n'
+    '    if (!!ret)\n'
+    '        return ret;\n'
+    '\n'
+    '    // NOTE: we only check file existence, not exec success!\n'
+    '    struct path kpath;\n'
+    '    if (!!kern_path(ksud_path, 0, &kpath))\n'
+    '        goto no_ksud;\n'
+    '\n'
+    '    path_put(&kpath);\n'
+    '    pr_info("%s su->ksud!", syscall_name);\n'
+    '    *filename_user = ksud_user_path();\n'
+    '    return 0;\n'
+    '\n'
+    'no_ksud:\n'
+    'no_escalate:\n'
+    '    pr_info("%s su->sh!", syscall_name);\n'
+    '    *filename_user = sh_user_path();\n'
+    '    return 0;\n'
+    '}\n'
+    '\n'
+    'int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags)\n'
+    '{\n'
+    '    if (!is_su_allowed(filename_user))\n'
+    '        return 0;\n'
+    '\n'
+    '    ksu_sucompat_user_common(filename_user, "faccessat", false);\n'
+    '    return 0;\n'
+    '}\n'
+    '\n'
+    'int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)\n'
+    '{\n'
+    '    if (!is_su_allowed(filename_user))\n'
+    '        return 0;\n'
+    '\n'
+    '    ksu_sucompat_user_common(filename_user, "newfstatat", false);\n'
+    '    return 0;\n'
+    '}')
+if _susfs_stat_pat.search(_sucompat):
+    _sucompat = _susfs_stat_pat.sub(lambda m: _susfs_stat_new, _sucompat, count=1)
+    Path('kernel/feature/sucompat.c').write_text(_sucompat)
+    print('kernel/feature/sucompat.c: ganti ksu_handle_stat/faccessat versi SUSFS ke user-pointer dipasang')
+else:
+    raise SystemExit('ERROR: pola ksu_handle_stat/faccessat versi SUSFS tidak ditemukan di sucompat.c')
+# Header: deklarasi stat/faccessat di blok SUSFS -> user-pointer
 patch('kernel/feature/sucompat.h',
-      '#ifdef CONFIG_KSU_SUSFS\n',
-      '/* 2026-11-30: lihat fix-nova.py section 6 — blok SUSFS dimatikan,\n'
-      ' * pakai deklarasi user-pointer di blok #else. */\n'
-      '#if 0 /* sucompat SUSFS block disabled, use #else user-pointer API */\n',
-      'matikan blok SUSFS di sucompat.h (paksa API user-pointer)')
+      '#ifdef CONFIG_KSU_SUSFS\n'
+      'int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);\n'
+      'int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);\n',
+      '#ifdef CONFIG_KSU_SUSFS\n'
+      '/* 2026-11-30: deklarasi disamakan dengan definisi user-pointer\n'
+      ' * di sucompat.c (lihat fix-nova.py section 6). */\n'
+      'int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags);\n'
+      'int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n',
+      'samakan deklarasi stat/faccessat di sucompat.h ke user-pointer')
 
 print('Semua fix Nova selesai.')
 PY
@@ -736,8 +831,12 @@ grep -q 'int susfs_add_sus_avd_allowed_by_type(u32 s_type' kernel/selinux/sepoli
 grep -q 'config KSU_SUSFS_SUS_OVERLAYFS' kernel/Kconfig || { echo "ERROR: opsi SUS_OVERLAYFS tidak ada di Kconfig" >&2; exit 1; }
 grep -q 'define SUSFS_MAGIC 0xFAFAFAFA' kernel/supercall/dispatch.c || { echo "ERROR: define SUSFS_MAGIC tidak ada di dispatch.c" >&2; exit 1; }
 grep -Fq 'ksu_strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));' kernel/sulog/event.c || { echo "ERROR: fix strncpy di sulog/event.c tidak terpasang" >&2; exit 1; }
-grep -Fq '#if 0 /* sucompat SUSFS block disabled' kernel/feature/sucompat.c || { echo "ERROR: blok SUSFS sucompat.c tidak dimatikan" >&2; exit 1; }
-grep -Fq '#if 0 /* sucompat SUSFS block disabled' kernel/feature/sucompat.h || { echo "ERROR: blok SUSFS sucompat.h tidak dimatikan" >&2; exit 1; }
+[ "$(grep -Fc 'int ksu_handle_stat(int *dfd, const char __user' kernel/feature/sucompat.c)" = "2" ] || { echo "ERROR: ksu_handle_stat user-pointer harus ada 2x (blok SUSFS + blok #else)" >&2; exit 1; }
+[ "$(grep -Fc 'int ksu_handle_stat(int *dfd, struct filename' kernel/feature/sucompat.c)" = "0" ] || { echo "ERROR: ksu_handle_stat struct-filename masih ada" >&2; exit 1; }
+[ "$(grep -Fc 'int ksu_handle_faccessat(int *dfd, const char __user' kernel/feature/sucompat.c)" = "2" ] || { echo "ERROR: ksu_handle_faccessat user-pointer harus ada 2x" >&2; exit 1; }
+[ "$(grep -Fc 'int ksu_handle_faccessat(int *dfd, struct filename' kernel/feature/sucompat.c)" = "0" ] || { echo "ERROR: ksu_handle_faccessat struct-filename masih ada" >&2; exit 1; }
+grep -Fq '#ifdef CONFIG_KSU_SUSFS' kernel/feature/sucompat.c || { echo "ERROR: guard SUSFS sucompat.c hilang" >&2; exit 1; }
+grep -Fq '#ifdef CONFIG_KSU_SUSFS' kernel/feature/sucompat.h || { echo "ERROR: guard SUSFS sucompat.h hilang" >&2; exit 1; }
 echo "[+] Compat Nova untuk SUSFS 1.5.5 OK"
 cd "$KERNEL_ROOT"
 
