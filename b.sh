@@ -49,10 +49,18 @@ set -e
 #   - LOCALVERSION "-Nova-@masalek" supaya kernelnya gampang
 #     dibedakan dari build ReSukiSU.
 #   - SMOOTH PACK (2026-11-30, base run #33 tanpa SUSFS):
-#     BFQ + zstd (zram) + BBR/FQ + KSM (TAHAP 4), WireGuard
-#     out-of-tree (TAHAP 5, wireguard-linux-compat v1.0.20220627).
-#     SUSFS tetap mati (alasan di atas; run #36/#38 bootloop).
-#     Jebakan 4.14 + cara verifikasi ada di komentar TAHAP 4/5.
+#     BBR/FQ + KSM (TAHAP 4), WireGuard out-of-tree (TAHAP 5,
+#     wireguard-linux-compat v1.0.20220627). SUSFS tetap mati
+#     (alasan di atas; run #36/#38 bootloop). Jebakan 4.14 +
+#     cara verifikasi ada di komentar TAHAP 4/5.
+#     2026-12-01 (Masale): BFQ DIHAPUS, zstd DIHAPUS — zram pakai
+#     LZ4 saja (CRYPTO_LZ4 sudah =y di defconfig baseline).
+#   - TAHAP 1f (2026-12-01, run #42): governor schedXsn
+#     cherry-pick dari upstream Xsanzz + K-Lapse auto-schedule
+#     (DEFAULT_ENABLE 0 -> 1, time-based 17:30-07:30). BUKAN
+#     rebase — WALT + K-Lapse sudah ada di tree ini (walt.c /
+#     klapse.c identik dengan upstream; SCHED_WALT=y + KLAPSE=y
+#     sudah nyala di run #33/#41).
 #   - TAHAP 4a (fix run #39, 2026-11-30): tcp_bbr.c tree ini
 #     kehilangan definisi bbr_min_tso_segs() (campuran BBR lama +
 #     baru) — BBR tidak pernah di-compile sebelum smooth pack,
@@ -392,6 +400,103 @@ grep -q 'ksu_handle_vfs_fstat' fs/stat.c || { echo "ERROR: hook fstat tidak terp
 echo "[+] Hook vfs_read + fstat OK"
 
 # ==========================================
+# TAHAP 1f: Governor schedXsn + K-Lapse auto-schedule (cherry-pick
+# dari upstream Xsanzz-13/kernel_workspace, 2026-12-01, run #42)
+#   Masale: "gas aj yang stabil" — JANGAN rebase (b.sh upstream
+#   pakai tiann KernelSU v3.2.4, bukan Nova; rebase akan buang
+#   WireGuard + smooth pack + hook Nova). WALT + K-Lapse SUDAH
+#   ada di tree ini (walt.c / klapse.c identik dengan upstream,
+#   CONFIG_SCHED_WALT=y + CONFIG_KLAPSE=y sudah nyala di run
+#   #33/#41). Yang beneran belum ada cuma governor schedXsn:
+#   - kernel/sched/cpufreq_schedXsn.c (1151 baris, turunan
+#     schedutil, tuning frekuensi oleh @Xsannn). Pakai
+#     cpu_util_freq() / boosted_cpu_util() yang SUDAH ada di
+#     tree ini (fair.c:6055, schedutil.c:25-26); core.c /
+#     fair.c / sched.h / cpufreq_schedutil.c identik dengan
+#     upstream, jadi tidak butuh port scheduler core.
+#   - entri Kconfig di drivers/cpufreq/Kconfig + 2 baris di
+#     kernel/sched/Makefile + CONFIG_CPU_FREQ_GOV_SCHEDXSN=y
+#     di TAHAP 4. Default governor TETAP schedutil (upstream
+#     juga begitu: # CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDXSN is
+#     not set). schedXsn tinggal dipilih saat runtime.
+#   K-Lapse auto-schedule ("layar kuning" otomatis):
+#   - DEFAULT_ENABLE 0 -> 1 di include/linux/klapse.h (0=off,
+#     1=time-based, 2=brightness-based). Mode 1 aktif otomatis
+#     17:30-07:30 (start_minute=1050, stop_minute=450 di
+#     klapse.c). Bisa diubah runtime via
+#     /sys/module/klapse/parameters/enabled_mode.
+# ==========================================
+echo "[+] Port governor schedXsn + K-Lapse auto-schedule (upstream Xsanzz)..."
+cd "$KERNEL_ROOT"
+
+SCHEDXSN_URL="https://raw.githubusercontent.com/Xsanzz-13/kernel_workspace/main/kernel/sched/cpufreq_schedXsn.c"
+SCHEDXSN_SHA="12eba2f88f207e2ce5898dca4b3e970a61d112d5d1c29ddaff2614ee33e868ac"
+curl -fsSL "$SCHEDXSN_URL" -o kernel/sched/cpufreq_schedXsn.c
+echo "$SCHEDXSN_SHA  kernel/sched/cpufreq_schedXsn.c" | sha256sum -c - || { echo "ERROR: sha256 cpufreq_schedXsn.c tidak cocok — upstream berubah?" >&2; exit 1; }
+echo "[+] cpufreq_schedXsn.c diunduh + sha256 cocok"
+
+python3 - <<'PY'
+from pathlib import Path
+
+# 1) Kconfig: entri governor schedXsn (teks persis upstream)
+kcfg = Path('drivers/cpufreq/Kconfig')
+text = kcfg.read_text()
+entry = """config CPU_FREQ_GOV_SCHEDXSN
+        bool "'schedXsn' cpufreq policy governor"
+        depends on CPU_FREQ && SMP
+        select CPU_FREQ_GOV_ATTR_SET
+        select IRQ_WORK
+        help
+          This governor is based on schedutil with frequency selection tuning.
+          If in doubt, say N.
+
+"""
+if 'config CPU_FREQ_GOV_SCHEDXSN' in text:
+    print('drivers/cpufreq/Kconfig: entri SCHEDXSN sudah ada, skip')
+else:
+    anchor = 'comment "CPU frequency scaling drivers"'
+    if anchor not in text:
+        raise SystemExit('ERROR: anchor Kconfig tidak ditemukan: ' + anchor)
+    text = text.replace(anchor, entry + anchor, 1)
+    kcfg.write_text(text)
+    print('drivers/cpufreq/Kconfig: entri SCHEDXSN ditambahkan')
+
+# 2) Makefile: obj + GCOV untuk schedXsn (teks persis upstream)
+mk = Path('kernel/sched/Makefile')
+text = mk.read_text()
+lines = ("obj-$(CONFIG_CPU_FREQ_GOV_SCHEDXSN) += cpufreq_schedXsn.o\n"
+         "GCOV_PROFILE_cpufreq_schedXsn.o :=$(CONFIG_SPRD_SCHED_GCOV)\n")
+if 'cpufreq_schedXsn.o' in text:
+    print('kernel/sched/Makefile: baris schedXsn sudah ada, skip')
+else:
+    anchor = ("obj-$(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) += cpufreq_schedutil.o\n"
+              "GCOV_PROFILE_cpufreq_schedutil.o :=$(CONFIG_SPRD_SCHED_GCOV)\n")
+    if anchor not in text:
+        raise SystemExit('ERROR: anchor Makefile tidak ditemukan (baris schedutil)')
+    text = text.replace(anchor, anchor + lines, 1)
+    mk.write_text(text)
+    print('kernel/sched/Makefile: baris schedXsn ditambahkan')
+
+# 3) K-Lapse: DEFAULT_ENABLE 0 -> 1 (time-based auto-schedule 17:30-07:30)
+h = Path('include/linux/klapse.h')
+text = h.read_text()
+if '#define DEFAULT_ENABLE 1' in text:
+    print('include/linux/klapse.h: DEFAULT_ENABLE sudah 1, skip')
+else:
+    anchor = '#define DEFAULT_ENABLE 0'
+    if anchor not in text:
+        raise SystemExit('ERROR: anchor klapse.h tidak ditemukan: ' + anchor)
+    text = text.replace(anchor, '#define DEFAULT_ENABLE 1', 1)
+    h.write_text(text)
+    print('include/linux/klapse.h: DEFAULT_ENABLE 0 -> 1 (time-based)')
+PY
+
+grep -q 'config CPU_FREQ_GOV_SCHEDXSN' drivers/cpufreq/Kconfig || { echo "ERROR: entri SCHEDXSN tidak ada di Kconfig" >&2; exit 1; }
+grep -q 'cpufreq_schedXsn.o' kernel/sched/Makefile || { echo "ERROR: baris schedXsn tidak ada di Makefile" >&2; exit 1; }
+grep -q '#define DEFAULT_ENABLE 1' include/linux/klapse.h || { echo "ERROR: DEFAULT_ENABLE bukan 1" >&2; exit 1; }
+echo "[+] Governor schedXsn + K-Lapse auto-schedule OK"
+
+# ==========================================
 # TAHAP 2: Extract Kernel Component
 # ==========================================
 echo "[+] Mengekstrak komponen sound/soc/sprd..."
@@ -455,23 +560,11 @@ scripts/config --file "$CFG" \
     -d KSU_SUSFS
 
 # ---- Smooth pack (2026-11-30, base run #33 tanpa SUSFS) ----
-#   - BFQ (CONFIG_IOSCHED_BFQ=y): scheduler blk-mq — UI tetap mulus
-#     saat storage sibuk. JEBAKAN 4.14: choice DEFAULT_IOSCHED di
-#     block/Kconfig.iosched HANYA berisi deadline/cfq/noop, TIDAK
-#     ADA pilihan bfq. Jadi `scripts/config --set-str
-#     DEFAULT_IOSCHED "bfq"` TIDAK akan bertahan melewati
-#     olddefconfig (Kconfig menghitung ulang string dari choice).
-#     Yang dikerjakan di sini: enable BFQ supaya scheduler-nya
-#     tersedia di kernel. Default aktif-nya di-set saat runtime
-#     (userspace: tulis "bfq" ke /sys/block/*/queue/scheduler,
-#     mis. lewat service script KernelSU) — lihat sim-config.md.
-#   - CRYPTO_ZSTD=y: supaya zram bisa pakai kompresi zstd (lebih
-#     padat dari LZ4 di RAM 2 GB). JEBAKAN 4.14: tidak ada config
-#     ZRAM_DEF_COMP di drivers/block/zram/Kconfig 4.14 (dicek
-#     langsung di tree commit ini) — default comp zram (lzo) HANYA
-#     bisa diubah saat runtime via /sys/block/zram0/comp_algorithm
-#     (sebelum mkswap/swapon). Kernel di sini cuma menyediakan
-#     algoritmanya; userspace yang memilih zstd (lihat sim-config.md).
+#   - 2026-12-01 (Masale): BFQ DIHAPUS, zstd DIHAPUS. Zram pakai
+#     LZ4 saja (CRYPTO_LZ4 sudah =y di defconfig baseline; default
+#     comp zram 4.14 adalah lzo — pilih lz4 saat runtime via
+#     /sys/block/zram0/comp_algorithm sebelum mkswap/swapon).
+#     I/O scheduler kembali ke default baseline ("noop").
 #   - TCP_CONG_BBR + DEFAULT_BBR + NET_SCH_FQ: BBR sebagai default
 #     congestion control + FQ untuk pacing BBR. DEFAULT_BBR adalah
 #     choice yang benar — DEFAULT_TCP_CONG adalah string TURUNAN
@@ -480,14 +573,21 @@ scripts/config --file "$CFG" \
 #     choice, dan nilainya sudah diverifikasi di bawah).
 #   - KSM=y: Kernel Samepage Merging, hemat RAM. Perlu diaktifkan
 #     juga saat runtime via /sys/kernel/mm/ksm/run (default mati).
-echo "[+] Mengaktifkan smooth pack (BFQ, zstd, BBR/FQ, KSM)..."
+echo "[+] Mengaktifkan smooth pack (BBR/FQ, KSM)..."
 scripts/config --file "$CFG" \
-    -e IOSCHED_BFQ \
-    -e CRYPTO_ZSTD \
     -e TCP_CONG_BBR \
     -e DEFAULT_BBR \
     -e NET_SCH_FQ \
     -e KSM
+
+# ---- Governor schedXsn (cherry-pick upstream Xsanzz, 2026-12-01) ----
+#   File + Kconfig + Makefile dipasang di TAHAP 1f. Governor-nya
+#   tersedia; default TETAP schedutil (upstream juga begitu).
+#   Pilih schedXsn saat runtime kalau mau coba.
+#   HZ tetap 250 (tidak diubah ke 300 — base run #33 yang terbukti).
+echo "[+] Mengaktifkan governor schedXsn..."
+scripts/config --file "$CFG" \
+    -e CPU_FREQ_GOV_SCHEDXSN
 
 # ---- Nama kernel ----
 scripts/config --file "$CFG" --set-str LOCALVERSION "-Nova-@masalek" -d LOCALVERSION_AUTO
@@ -510,13 +610,14 @@ fi
 # Fail fast smooth pack (2026-11-30): semua symbol di bawah HARUS
 # jadi =y / ke-set setelah olddefconfig, kalau tidak build gagal
 # di sini (bukan diam-diam jadi kernel tanpa fitur).
-grep -qx 'CONFIG_IOSCHED_BFQ=y' "$CFG" || { echo 'CONFIG_IOSCHED_BFQ=y hilang' >&2; exit 1; }
-grep -qx 'CONFIG_CRYPTO_ZSTD=y' "$CFG" || { echo 'CONFIG_CRYPTO_ZSTD=y hilang' >&2; exit 1; }
 grep -qx 'CONFIG_TCP_CONG_BBR=y' "$CFG" || { echo 'CONFIG_TCP_CONG_BBR=y hilang' >&2; exit 1; }
 grep -qx 'CONFIG_DEFAULT_BBR=y' "$CFG" || { echo 'CONFIG_DEFAULT_BBR=y hilang' >&2; exit 1; }
 grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG" || { echo 'CONFIG_DEFAULT_TCP_CONG bukan "bbr"' >&2; exit 1; }
 grep -qx 'CONFIG_NET_SCH_FQ=y' "$CFG" || { echo 'CONFIG_NET_SCH_FQ=y hilang' >&2; exit 1; }
 grep -qx 'CONFIG_KSM=y' "$CFG" || { echo 'CONFIG_KSM=y hilang' >&2; exit 1; }
+# Governor schedXsn (TAHAP 1f, 2026-12-01) + zram LZ4 harus ada.
+grep -qx 'CONFIG_CPU_FREQ_GOV_SCHEDXSN=y' "$CFG" || { echo 'CONFIG_CPU_FREQ_GOV_SCHEDXSN=y hilang' >&2; exit 1; }
+grep -qx 'CONFIG_CRYPTO_LZ4=y' "$CFG" || { echo 'CONFIG_CRYPTO_LZ4=y hilang — zram tidak bisa pakai lz4' >&2; exit 1; }
 # Guard jebakan 4.14: DEFAULT_IOSCHED TIDAK BOLEH "bfq" (choice
 # hanya deadline/cfq/noop) — kalau ada yang mengembalikannya,
 # gagal di sini supaya tidak diam-diam jadi noop lagi.
@@ -524,7 +625,7 @@ if grep -qx 'CONFIG_DEFAULT_IOSCHED="bfq"' "$CFG"; then
   echo 'CONFIG_DEFAULT_IOSCHED="bfq" tidak valid di 4.14 — choice hanya deadline/cfq/noop' >&2
   exit 1
 fi
-echo "[+] Smooth pack config OK (BFQ, zstd, BBR, FQ, KSM)"
+echo "[+] Smooth pack config OK (BBR, FQ, KSM) + schedXsn + zram lz4"
 
 # ---- TAHAP 4a: Fix BBR — bbr_min_tso_segs() hilang di tcp_bbr.c ----
 #   Run #39 GAGAL compile net/ipv4/tcp_bbr.o:
