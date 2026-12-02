@@ -366,13 +366,13 @@ static int sprd_panel_get_modes(struct drm_panel *p)
 
 		vm.hactive = surface_width;
 		vm.vactive = surface_height;
-		vm.pixelclock = surface_width * surface_height * 60;
+		vm.pixelclock = surface_width * surface_height * 70;
 
 		mode = drm_mode_create(p->drm);
 
 		mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_BUILTIN |
 			DRM_MODE_TYPE_CRTC_C;
-		mode->vrefresh = 60;
+		mode->vrefresh = 70;
 		drm_display_mode_from_videomode(&vm, mode);
 		drm_mode_probed_add(p->connector, mode);
 		mode_count++;
